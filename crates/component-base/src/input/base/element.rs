@@ -183,6 +183,7 @@ impl<M: InputModeKind> EditorScrollbar<M> {
     }
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl<M: InputModeKind> IntoElement for EditorScrollbar<M> {
     type Element = Self;
 
@@ -1597,6 +1598,7 @@ impl PrepaintState {
     }
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl<M: InputModeKind> IntoElement for TextElement<M> {
     type Element = Self;
 

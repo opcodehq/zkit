@@ -1,3 +1,6 @@
+#[cfg(feature = "gpui-fast")]
+extern crate fast_core as gpui;
+
 use std::future::Future;
 
 use gpui::{App, AppContext, Global, ReadGlobal, Task};

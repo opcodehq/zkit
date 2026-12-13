@@ -1,6 +1,8 @@
+#[cfg(not(feature = "gpui-fast"))]
+use gpui::IntoElement;
 use gpui::{
     A11ySubtreeBuilder, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, SharedString, Window, accesskit,
+    LayoutId, Pixels, SharedString, Window, accesskit,
 };
 
 /// Adds an author-provided accessibility identifier to an element.
@@ -19,6 +21,7 @@ impl<E> AccessibilityId<E> {
     }
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl<E> IntoElement for AccessibilityId<E>
 where
     E: Element,

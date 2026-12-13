@@ -12,8 +12,14 @@ workspace = true
 path = "src/gpui_tokio.rs"
 doctest = false
 
+[features]
+default = ["zkit-renderer"]
+zkit-renderer = ["dep:gpui"]
+gpui-fast = ["dep:fast_core"]
+
 [dependencies]
 anyhow.workspace = true
-gpui.workspace = true
+gpui = { workspace = true, optional = true }
+fast_core = { package = "gpui-fast", version = "=0.1.16", optional = true, default-features = false }
 gpui_util.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }

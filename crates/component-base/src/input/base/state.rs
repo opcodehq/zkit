@@ -1974,7 +1974,17 @@ impl<M: InputModeKind> InputBaseState<M> {
         let selection = self.selected_range;
         let reversed = self.selection_reversed;
         let selected_text = self.text.slice(selection).to_string();
+        #[cfg(not(feature = "gpui-fast"))]
         let mut request = cx.write_to_clipboard_async(ClipboardItem::new_string(selected_text));
+        // Fast has a synchronous, infallible-looking API. Never delete the
+        // selection on Cut unless the clipboard actually contains our text.
+        #[cfg(feature = "gpui-fast")]
+        let mut request = {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected_text.clone()));
+            let written = cx.read_from_clipboard().and_then(|item| item.text());
+            let confirmed = written.as_ref() == Some(&selected_text);
+            std::future::ready(confirmed.then_some(()).ok_or(()))
+        };
         // Native writes complete synchronously. Preserve their immediate edit/undo semantics.
         if let std::task::Poll::Ready(result) = std::future::Future::poll(
             std::pin::Pin::new(&mut request),
