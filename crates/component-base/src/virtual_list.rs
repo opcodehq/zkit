@@ -349,6 +349,7 @@ pub struct ItemSizeLayout {
     last_layout_bounds: Bounds<Pixels>,
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl IntoElement for VirtualList {
     type Element = Self;
 

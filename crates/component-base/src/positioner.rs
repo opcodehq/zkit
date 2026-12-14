@@ -4,10 +4,12 @@
 //! alignment, and viewport clamping cannot drift apart between popups,
 //! tooltips, and menus.
 
+#[cfg(not(feature = "gpui-fast"))]
+use gpui::IntoElement;
 use gpui::{
     Anchor, AnyElement, App, Bounds, Display, Element, GlobalElementId, Half as _,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Point, Position, Size, Style,
-    Window, point, px,
+    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
+    point, px,
 };
 
 use crate::Placement;
@@ -353,6 +355,7 @@ impl Element for Positioner {
     }
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl IntoElement for Positioner {
     type Element = Self;
 

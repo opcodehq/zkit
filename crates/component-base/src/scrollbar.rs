@@ -3,12 +3,14 @@ use std::{cell::Cell, ops::Deref, panic::Location, rc::Rc};
 use instant::{Duration, Instant};
 
 use crate::{AxisExt, theme::ActiveTheme as _};
+#[cfg(any(test, not(feature = "gpui-fast")))]
+use gpui::IntoElement;
 use gpui::{
     Anchor, App, Axis, Background, BorderStyle, Bounds, ContentMask, CursorStyle, Edges, Element,
-    ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    IsZero, LayoutId, ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Position, ScrollHandle, ScrollWheelEvent, Size, Style, UniformListScrollHandle, Window,
-    fill, point, prelude::FluentBuilder, px, relative, size,
+    ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IsZero, LayoutId,
+    ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Position,
+    ScrollHandle, ScrollWheelEvent, Size, Style, UniformListScrollHandle, Window, fill, point,
+    prelude::FluentBuilder, px, relative, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -794,6 +796,7 @@ impl Scrollbar {
     }
 }
 
+#[cfg(not(feature = "gpui-fast"))]
 impl IntoElement for Scrollbar {
     type Element = Self;
 

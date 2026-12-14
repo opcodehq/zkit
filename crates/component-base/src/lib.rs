@@ -4,6 +4,11 @@
 //! colors, sizing, and motion belong to applications or the
 //! `gpui-component` façade.
 
+#[cfg(feature = "gpui-fast")]
+extern crate fast_core as gpui;
+#[cfg(feature = "gpui-fast")]
+extern crate fast_macros as gpui_macros;
+
 mod accessibility;
 mod accordion;
 pub mod actions;
