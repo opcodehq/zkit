@@ -16,9 +16,9 @@
 //!   tiles are composited at the new offset.
 
 use crate::{
-    App, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, GlobalElementId, Overflow, Pixels,
-    Point, PolychromeSprite, PrepaintStateIndex, Rgba, ScaledPixels, Scene, Size, Style, TileCoord,
-    Window, WindowBackgroundAppearance,
+    App, AtlasTile, Bounds, ContentMask, Corners, DevicePixels, EdgeFadeParams, GlobalElementId,
+    Overflow, Pixels, Point, PolychromeSprite, PrepaintStateIndex, Rgba, ScaledPixels, Scene, Size,
+    Style, TileCoord, Window, WindowBackgroundAppearance,
     fast::{
         dependencies::{DependencyRecording, RenderDependencies},
         layers::{
@@ -393,11 +393,13 @@ pub(crate) fn composite_at(
             crate::fast::layers::policy::defer_unbaked(window, id);
             draw_into_frame(window, record.content.operations(), translation);
             let viewports = viewports(window);
+            let fade = window.scaled_edge_fade();
             insert_overlay(
                 &mut window.next_frame.scene,
                 &record.overlay,
                 translation,
                 viewports,
+                fade,
             );
             return;
         }
@@ -442,12 +444,20 @@ pub(crate) fn insert_layer(
         return;
     }
     let viewports = viewports(window);
-    insert_tile_quads(&mut window.next_frame.scene, layer, viewport, translation);
+    let fade = window.scaled_edge_fade();
+    insert_tile_quads(
+        &mut window.next_frame.scene,
+        layer,
+        viewport,
+        translation,
+        fade,
+    );
     insert_overlay(
         &mut window.next_frame.scene,
         &record.overlay,
         translation,
         viewports,
+        fade,
     );
     let stats = &mut window.layout_engine.as_mut().unwrap().retention.stats;
     stats.layer_frames_composited += 1;
@@ -464,6 +474,7 @@ pub(crate) fn insert_tile_quads(
     layer: &Layer,
     viewport: Bounds<ScaledPixels>,
     translation: Point<ScaledPixels>,
+    fade: EdgeFadeParams,
 ) {
     let Some(record) = layer.record.as_ref() else {
         return;
@@ -511,7 +522,7 @@ pub(crate) fn insert_tile_quads(
                 },
                 content_mask: ContentMask { bounds: viewport },
                 corner_radii: Corners::default(),
-                fade: Default::default(),
+                fade,
                 alpha_mask: Default::default(),
                 tile: AtlasTile {
                     texture_id,
@@ -540,11 +551,34 @@ fn insert_overlay(
     overlay: &[Primitive],
     translation: Point<ScaledPixels>,
     viewports: Viewports,
+    fade: EdgeFadeParams,
 ) {
     for primitive in overlay {
         let mut primitive = translate_primitive(primitive, translation);
         clip_primitive(&mut primitive, viewports);
+        apply_fade(&mut primitive, fade);
         scene.insert_primitive(primitive);
+    }
+}
+
+fn apply_fade(primitive: &mut Primitive, fade: EdgeFadeParams) {
+    if fade == EdgeFadeParams::default() {
+        return;
+    }
+    let set = |target: &mut EdgeFadeParams| {
+        if *target == EdgeFadeParams::default() {
+            *target = fade;
+        }
+    };
+    match primitive {
+        Primitive::Quad(p) => set(&mut p.fade),
+        Primitive::MonochromeSprite(p) => set(&mut p.fade),
+        Primitive::SubpixelSprite(p) => set(&mut p.fade),
+        Primitive::PolychromeSprite(p) => set(&mut p.fade),
+        Primitive::Shadow(_)
+        | Primitive::Path(_)
+        | Primitive::Underline(_)
+        | Primitive::Surface(_) => {}
     }
 }
 
@@ -651,12 +685,14 @@ pub(crate) fn draw_into_frame<'a>(
 ) {
     let viewports = viewports(window);
     let viewport = viewports.snapped;
+    let fade = window.scaled_edge_fade();
     let scene = &mut window.next_frame.scene;
     for operation in operations {
         match operation {
             PaintOperation::Primitive(primitive) => {
                 let mut primitive = translate_primitive(primitive, delta);
                 clip_primitive(&mut primitive, viewports);
+                apply_fade(&mut primitive, fade);
                 scene.insert_primitive(primitive);
             }
             PaintOperation::BackdropBlur(blur) => {
@@ -730,6 +766,8 @@ fn repaint(
     window.content_mask_stack.push(ContentMask {
         bounds: painting.painted_region,
     });
+    let saved_edge_fade = window.edge_fade.take();
+    let saved_rounded_clip = window.rounded_clip.take();
     mem::swap(&mut window.next_frame.scene, &mut painting.scene);
     let paint_start = window.paint_index();
     window.take_hover_reads();
@@ -749,6 +787,8 @@ fn repaint(
     let hovers: Rc<[_]> = window.retained_state.hover_dependencies[hovers_start..].into();
     let paint_end = window.paint_index();
     mem::swap(&mut window.next_frame.scene, &mut painting.scene);
+    window.edge_fade = saved_edge_fade;
+    window.rounded_clip = saved_rounded_clip;
     window.content_mask_stack.pop();
 
     let scale_factor = window.scale_factor();
