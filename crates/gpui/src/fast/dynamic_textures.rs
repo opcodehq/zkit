@@ -864,6 +864,8 @@ mod tests {
             },
             grayscale: false.into(),
             opacity: 1.,
+            fade: Default::default(),
+            alpha_mask: Default::default(),
             bounds: Bounds {
                 origin: point(ScaledPixels(0.), ScaledPixels(0.)),
                 size: size(ScaledPixels(64.), ScaledPixels(64.)),

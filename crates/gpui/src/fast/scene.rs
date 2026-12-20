@@ -187,6 +187,9 @@ impl Scene {
                 crate::PaintOperation::FastRoundedClip(clip) => {
                     lines.push(format!("rounded clip {clip:?}"))
                 }
+                crate::PaintOperation::BackdropBlur(blur) => {
+                    lines.push(format!("backdrop blur {blur:?}"))
+                }
                 crate::PaintOperation::Primitive(..) => {}
             }
         }

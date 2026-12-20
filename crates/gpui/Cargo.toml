@@ -540,3 +540,11 @@ optional = true
 [lints.rust.unexpected_cfgs]
 level = "allow"
 priority = 0
+
+[[example]]
+name = "backdrop_blur"
+path = "examples/backdrop_blur.rs"
+
+[dev-dependencies]
+gpui = { path = ".", features = ["test-support"] }
+gpui_platform = { path = "../gpui_platform" }

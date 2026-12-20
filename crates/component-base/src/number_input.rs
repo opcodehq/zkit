@@ -418,7 +418,7 @@ mod tests {
 
         cx.update(|window, cx| {
             state.update(cx, |state, cx| state.focus(window, cx));
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         cx.update(|window, cx| {
             assert!(

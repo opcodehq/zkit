@@ -197,6 +197,9 @@ fn paint(scene: &mut Scene, rng: &mut StdRng) -> Vec<Painted> {
                             color,
                             tile: tile(id, AtlasTextureKind::Monochrome, texture),
                             transformation: TransformationMatrix::unit(),
+                            fade: Default::default(),
+                            blur: 0.,
+                            pad2: 0.,
                         }),
                         Kind::Subpixel => scene.insert_primitive(SubpixelSprite {
                             order: 0,
@@ -206,6 +209,9 @@ fn paint(scene: &mut Scene, rng: &mut StdRng) -> Vec<Painted> {
                             color,
                             tile: tile(id, AtlasTextureKind::Subpixel, texture),
                             transformation: TransformationMatrix::unit(),
+                            fade: Default::default(),
+                            blur: 0.,
+                            pad2: 0.,
                         }),
                         Kind::Polychrome => scene.insert_primitive(PolychromeSprite {
                             order: 0,
@@ -215,6 +221,8 @@ fn paint(scene: &mut Scene, rng: &mut StdRng) -> Vec<Painted> {
                             bounds: b,
                             content_mask,
                             corner_radii: Corners::default(),
+                            fade: Default::default(),
+                            alpha_mask: Default::default(),
                             tile: tile(id, AtlasTextureKind::Polychrome, texture),
                         }),
                         Kind::Quad => unreachable!(),

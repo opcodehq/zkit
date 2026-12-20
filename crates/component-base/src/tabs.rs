@@ -259,7 +259,7 @@ mod tests {
             let clicks = clicks.clone();
             move |_, _| TabHarness { disabled, clicks }
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         (cx, clicks)
     }
 
@@ -310,7 +310,7 @@ mod tests {
         let captured: Captured = Arc::new(Mutex::new(None));
         let result = captured.clone();
         let (_, cx) = cx.add_window_view(move |_, _| Probe(captured));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let (selected, disabled) = result.lock().unwrap().take().unwrap();
 
         assert_eq!(selected.role(), Role::Tab);
@@ -363,7 +363,7 @@ mod tests {
         let captured: Captured = Arc::new(Mutex::new(None));
         let result = captured.clone();
         let (_, cx) = cx.add_window_view(move |_, _| Probe(captured));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(result.lock().unwrap().take().unwrap().role(), Role::TabList);
     }
 }

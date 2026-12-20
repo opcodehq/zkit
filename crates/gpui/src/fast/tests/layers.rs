@@ -229,6 +229,7 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
             PaintOperation::FastRoundedClip(clip) => {
                 crate::fast::rounded_clip::record(&mut whole, *clip)
             }
+            PaintOperation::BackdropBlur(blur) => whole.insert_backdrop_blur(*blur),
         }
     }
     whole.finish();
@@ -244,6 +245,7 @@ fn content_in_parts_draws_each_tile_as_one_scene_does() {
                 PaintOperation::StartLayer(bounds) => PaintOperation::StartLayer(*bounds),
                 PaintOperation::EndLayer => PaintOperation::EndLayer,
                 PaintOperation::FastRoundedClip(clip) => PaintOperation::FastRoundedClip(*clip),
+                PaintOperation::BackdropBlur(blur) => PaintOperation::BackdropBlur(*blur),
             })
             .collect();
         LayerPart {
@@ -399,6 +401,9 @@ fn translation_moves_every_position_a_primitive_carries() {
         color: Hsla::red(),
         tile: atlas_tile(),
         transformation: rotation,
+        fade: Default::default(),
+        blur: 0.,
+        pad2: 0.,
     };
     let Primitive::MonochromeSprite(moved) = translate(mono.into()) else {
         unreachable!()
@@ -430,6 +435,9 @@ fn translation_moves_every_position_a_primitive_carries() {
         color: Hsla::red(),
         tile: atlas_tile(),
         transformation: rotation,
+        fade: Default::default(),
+        blur: 0.,
+        pad2: 0.,
     };
     let Primitive::SubpixelSprite(moved) = translate(subpixel.into()) else {
         unreachable!()
@@ -446,6 +454,8 @@ fn translation_moves_every_position_a_primitive_carries() {
         bounds: sp(1., 2., 3., 4.),
         content_mask: mask,
         corner_radii: Default::default(),
+        fade: Default::default(),
+        alpha_mask: Default::default(),
         tile: atlas_tile(),
     };
     let Primitive::PolychromeSprite(moved) = translate(poly.into()) else {
@@ -1688,6 +1698,9 @@ mod footprints {
                     crate::ScaledPixels(-475.),
                     crate::ScaledPixels(-135.),
                 )),
+            fade: Default::default(),
+            blur: 0.,
+            pad2: 0.,
         }
     }
 

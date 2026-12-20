@@ -133,6 +133,8 @@ fn scenes(tiles: &[TileCoord], nudge: f32) -> (Scene, Scene) {
             },
             content_mask: ContentMask { bounds: viewport },
             corner_radii: Default::default(),
+            fade: Default::default(),
+            alpha_mask: Default::default(),
             tile: crate::AtlasTile {
                 texture_id: layer_tile_texture_id(frame.key),
                 tile_id: layer_tile_id(tile),
