@@ -546,5 +546,10 @@ name = "backdrop_blur"
 path = "examples/backdrop_blur.rs"
 
 [dev-dependencies]
-gpui = { path = ".", features = ["test-support"] }
+collections = { version = "=0.3.12", package = "gpui-pre-collections", features = ["test-support"] }
+futures-concurrency = "7.7.1"
 gpui_platform = { path = "../gpui_platform" }
+http_client = { version = "=0.3.12", package = "gpui-pre-http-client", features = ["test-support"] }
+postage = { version = "0.5", features = ["blocking"] }
+proptest = { version = "1.12.0", features = ["attr-macro"] }
+web-time = "1.1.0"
