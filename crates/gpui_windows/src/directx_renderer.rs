@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 use std::{
     slice,
     sync::{Arc, OnceLock},
@@ -24,15 +25,10 @@ use crate::*;
 use gpui::*;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
-const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+pub(crate) const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
 const PATH_MULTISAMPLE_COUNT: u32 = 4;
-
-mod backdrop;
-use backdrop::BackdropResources;
-
-#[cfg(test)]
-mod backdrop_tests;
+const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 pub(crate) struct FontInfo {
     pub gamma_ratios: [f32; 4],
@@ -43,32 +39,25 @@ pub(crate) struct FontInfo {
 
 pub(crate) struct DirectXRenderer {
     hwnd: HWND,
-    atlas: Arc<DirectXAtlas>,
-    devices: Option<DirectXRendererDevices>,
-    resources: Option<DirectXResources>,
-    globals: DirectXGlobalElements,
-    pipelines: DirectXRenderPipelines,
-    direct_composition: Option<DirectComposition>,
-    /// Deferred GPUI content above native children, once enabled.
-    overlay: Option<OverlayPlane>,
-    /// Set once [`Self::enable_overlay`] succeeds. Device-lost recovery
-    /// restores the overlay from this, not from `overlay` — a failed
-    /// recovery attempt has already dropped it before the retry.
-    overlay_requested: bool,
-    overlay_generation: u64,
-    /// While drawing the overlay: the base frame its backdrop blurs sample,
-    /// so frosted popovers blur the UI beneath rather than an empty plane.
-    backdrop_source: Option<ID3D11Texture2D>,
+    pub(crate) atlas: Arc<DirectXAtlas>,
+    pub(crate) devices: Option<DirectXRendererDevices>,
+    pub(crate) resources: Option<DirectXResources>,
+    pub(crate) globals: DirectXGlobalElements,
+    pub(crate) pipelines: DirectXRenderPipelines,
+    pub(crate) direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
 
-    width: u32,
-    height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
-    skip_draws: bool,
+    pub(crate) skip_draws: bool,
+    pub(crate) fast_frame: crate::fast::frame::FrameState,
+    pub(crate) fast_composition: crate::fast::composition::DirectXComposition,
+    pub(crate) fast_recovery: crate::fast::device_recovery::RecoveryState,
 }
 
 /// Direct3D objects
@@ -79,41 +68,40 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     dxgi_device: Option<IDXGIDevice>,
-    annotation: Option<ID3DUserDefinedAnnotation>,
+    pub(crate) annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
-struct DirectXResources {
-    // Created only when a visible backdrop is drawn; dropped on resize/recovery.
-    backdrop: Option<BackdropResources>,
+pub(crate) struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
-    render_target_view: Option<ID3D11RenderTargetView>,
+    pub(crate) render_target_view: Option<ID3D11RenderTargetView>,
 
     // Path intermediate textures (with MSAA)
-    path_intermediate_texture: ID3D11Texture2D,
-    path_intermediate_srv: Option<ID3D11ShaderResourceView>,
-    path_intermediate_msaa_texture: ID3D11Texture2D,
-    path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
+    pub(crate) path_intermediate_texture: ID3D11Texture2D,
+    pub(crate) path_intermediate_srv: Option<ID3D11ShaderResourceView>,
+    pub(crate) path_intermediate_msaa_texture: ID3D11Texture2D,
+    pub(crate) path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
 }
 
-struct DirectXRenderPipelines {
-    shadow_pipeline: PipelineState<Shadow>,
-    quad_pipeline: PipelineState<Quad>,
-    path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
-    path_sprite_pipeline: PipelineState<PathSprite>,
-    underline_pipeline: PipelineState<Underline>,
-    mono_sprites: PipelineState<MonochromeSprite>,
-    subpixel_sprites: PipelineState<SubpixelSprite>,
-    poly_sprites: PipelineState<PolychromeSprite>,
+pub(crate) struct DirectXRenderPipelines {
+    pub(crate) shadow_pipeline: PipelineState<Shadow>,
+    pub(crate) quad_pipeline: PipelineState<Quad>,
+    pub(crate) path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
+    pub(crate) path_sprite_pipeline: PipelineState<PathSprite>,
+    pub(crate) underline_pipeline: PipelineState<Underline>,
+    pub(crate) mono_sprites: PipelineState<MonochromeSprite>,
+    pub(crate) subpixel_sprites: PipelineState<SubpixelSprite>,
+    pub(crate) poly_sprites: PipelineState<PolychromeSprite>,
 }
 
-struct DirectXGlobalElements {
-    global_params_buffer: Option<ID3D11Buffer>,
-    sampler: Option<ID3D11SamplerState>,
+pub(crate) struct DirectXGlobalElements {
+    pub(crate) global_params_buffer: Option<ID3D11Buffer>,
+    pub(crate) batch_params_buffer: Option<ID3D11Buffer>,
+    pub(crate) sampler: Option<ID3D11SamplerState>,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -131,64 +119,10 @@ impl Drop for Annotation<'_> {
     }
 }
 
-struct DirectComposition {
-    comp_device: IDCompositionDevice,
-    comp_target: IDCompositionTarget,
-    comp_visual: IDCompositionVisual,
-}
-
-/// The base swap chain's visual hosts two children: `layer`, where native
-/// surfaces (WebView2) mount, and above it `visual`, a second swap chain for
-/// deferred GPUI content. An empty overlay detaches its content and draws
-/// nothing, so frames without menus cost exactly what they did before.
-struct OverlayPlane {
-    resources: DirectXResources,
-    layer: IDCompositionVisual,
-    visual: IDCompositionVisual,
-    attached: bool,
-}
-
-impl OverlayPlane {
-    fn new(
-        devices: &DirectXRendererDevices,
-        composition: &DirectComposition,
-        width: u32,
-        height: u32,
-        hwnd: HWND,
-    ) -> Result<Self> {
-        let resources = DirectXResources::new(devices, width, height, hwnd, false)
-            .context("Creating overlay resources")?;
-        unsafe {
-            let layer = composition.comp_device.CreateVisual()?;
-            let visual = composition.comp_device.CreateVisual()?;
-            visual.SetContent(&resources.swap_chain)?;
-            composition
-                .comp_visual
-                .AddVisual(&layer, false, None::<&IDCompositionVisual>)?;
-            composition.comp_visual.AddVisual(&visual, true, &layer)?;
-            composition.comp_device.Commit()?;
-            Ok(Self {
-                resources,
-                layer,
-                visual,
-                attached: true,
-            })
-        }
-    }
-
-    fn set_attached(&mut self, attached: bool) -> Result<()> {
-        if self.attached != attached {
-            unsafe {
-                if attached {
-                    self.visual.SetContent(&self.resources.swap_chain)?;
-                } else {
-                    self.visual.SetContent(None::<&windows::core::IUnknown>)?;
-                }
-            }
-            self.attached = attached;
-        }
-        Ok(())
-    }
+pub(crate) struct DirectComposition {
+    pub(crate) comp_device: IDCompositionDevice,
+    pub(crate) comp_target: IDCompositionTarget,
+    pub(crate) comp_visual: IDCompositionVisual,
 }
 
 impl DirectXRendererDevices {
@@ -233,6 +167,7 @@ impl DirectXRenderer {
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        crate::fast::dynamic_textures::init(&devices.device, &devices.device_context);
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
@@ -260,14 +195,13 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
-            overlay: None,
-            overlay_requested: false,
-            overlay_generation: 0,
-            backdrop_source: None,
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
             skip_draws: false,
+            fast_frame: crate::fast::frame::FrameState::default(),
+            fast_composition: crate::fast::composition::DirectXComposition::default(),
+            fast_recovery: crate::fast::device_recovery::RecoveryState::default(),
         })
     }
 
@@ -282,7 +216,8 @@ impl DirectXRenderer {
             .as_ref()
             .expect("devices missing")
             .device_context;
-        update_buffer(
+        crate::fast::globals::write_globals(
+            &self.fast_frame,
             device_context,
             self.globals.global_params_buffer.as_ref().unwrap(),
             &[GlobalParams {
@@ -305,12 +240,18 @@ impl DirectXRenderer {
             device_context
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            device_context
+                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            device_context
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+            device_context
+                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
         Ok(())
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    pub(crate) fn present(&mut self) -> Result<()> {
         let result = unsafe {
             self.resources
                 .as_ref()
@@ -318,6 +259,8 @@ impl DirectXRenderer {
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
+        #[cfg(test)]
+        crate::fast::native_tests::present(self.hwnd, self.direct_composition.is_some(), result.0);
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -329,6 +272,8 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        crate::fast::layers::release_tiles(self);
+        crate::fast::composition::release(self);
         let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
@@ -340,7 +285,6 @@ impl DirectXRenderer {
             }
 
             self.resources.take();
-            self.overlay.take();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
                 devices.device_context.ClearState();
@@ -392,13 +336,8 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        crate::fast::composition::recreate(self)?;
         self.skip_draws = true;
-        if self.overlay_requested {
-            // Native children were mounted on the lost device; the new
-            // generation tells their owners to remount.
-            self.enable_overlay()
-                .context("Re-enabling the scene overlay")?;
-        }
         Ok(())
     }
 
@@ -407,143 +346,34 @@ impl DirectXRenderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        if self.skip_draws {
-            return Ok(());
-        }
-        self.draw_scene(scene, background_appearance)?;
-        self.present()
-    }
-
-    /// Create the native layer and overlay plane (idempotent).
-    pub(crate) fn enable_overlay(&mut self) -> Result<()> {
-        if self.overlay.is_some() {
-            return Ok(());
-        }
-        let composition = self
-            .direct_composition
-            .as_ref()
-            .context("Native scene overlays require DirectComposition")?;
-        let devices = self.devices.as_ref().context("devices missing")?;
-        self.overlay = Some(OverlayPlane::new(
-            devices,
-            composition,
-            self.width,
-            self.height,
-            self.hwnd,
-        )?);
-        self.overlay_requested = true;
-        self.overlay_generation += 1;
-        Ok(())
-    }
-
-    pub(crate) fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
-    }
-
-    pub(crate) fn native_composition(&self) -> Option<NativeComposition> {
-        let composition = self.direct_composition.as_ref()?;
-        let overlay = self.overlay.as_ref()?;
-        Some(NativeComposition {
-            device: composition.comp_device.as_raw(),
-            layer: overlay.layer.as_raw(),
-            generation: self.overlay_generation,
-        })
-    }
-
-    /// Draw `scene[..overlay_start]` beneath native children and the rest
-    /// above them. Without deferred content the scene is drawn as-is (no
-    /// copy) and the overlay stays detached. Commits native-layer geometry
-    /// that presentation callbacks changed for this frame.
-    pub(crate) fn draw_layered(
-        &mut self,
-        scene: &Scene,
-        overlay_start: usize,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
-        if self.overlay.is_none() {
-            return self.draw(scene, background_appearance);
-        }
-        if self.skip_draws {
-            return Ok(());
-        }
-        let split = overlay_start.min(scene.len());
-        if split == scene.len() {
-            self.draw_scene(scene, background_appearance)?;
-            self.present()?;
-            self.overlay.as_mut().unwrap().set_attached(false)?;
-        } else {
-            let mut base = Scene::default();
-            base.replay(0..split, scene);
-            base.finish();
-            let mut overlay = Scene::default();
-            overlay.replay(split..scene.len(), scene);
-            overlay.finish();
-            self.draw_scene(&base, background_appearance)?;
-            // Present the base after the overlay is drawn: its back buffer
-            // is the overlay's blur source until then.
-            if !overlay.backdrop_blurs.is_empty() {
-                self.backdrop_source = self
-                    .resources
-                    .as_ref()
-                    .and_then(|resources| resources.render_target.clone());
-            }
-            // The overlay shares devices, pipelines and the atlas; only its
-            // swap chain and render targets differ.
-            self.swap_overlay_resources();
-            let drawn = self
-                .draw_scene(&overlay, WindowBackgroundAppearance::Transparent)
-                .and_then(|_| self.present());
-            self.swap_overlay_resources();
-            self.backdrop_source = None;
-            drawn?;
-            self.present()?;
-            self.overlay.as_mut().unwrap().set_attached(true)?;
-        }
-        if let Some(composition) = &self.direct_composition {
-            unsafe { composition.comp_device.Commit()? };
-        }
-        Ok(())
-    }
-
-    fn swap_overlay_resources(&mut self) {
-        let overlay = self.overlay.as_mut().expect("overlay missing");
-        std::mem::swap(
-            self.resources.as_mut().expect("resources missing"),
-            &mut overlay.resources,
-        );
-    }
-
-    // Kept separate from presentation so WARP tests can read the actual frame.
-    fn draw_scene(
-        &mut self,
-        scene: &Scene,
-        background_appearance: WindowBackgroundAppearance,
-    ) -> Result<()> {
-        if self.skip_draws {
+        if self.skip_draws || !crate::fast::device_recovery::can_draw(self) {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.render(scene, background_appearance)?;
+        self.present()
+    }
+
+    /// Clear the render target for `background_appearance` and encode every
+    /// primitive batch of `scene` into it, without presenting. Shared by
+    /// [`draw`](Self::draw) (which then presents) and
+    /// [`render_to_image`](Self::render_to_image) (which reads the target back
+    /// instead), so the two cannot drift.
+    pub(crate) fn render(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        crate::fast::layers::raster::rasterize_tiles(self, scene)?;
         self.pre_draw(&match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
         })?;
-
         self.upload_scene_buffers(scene)?;
-
-        {
-            // Age unused resources even if the scene contains only clipped or
-            // invalid blurs. Drawing a visible blur resets the idle counter.
-            let resources = self.resources.as_mut().context("resources missing")?;
-            if resources
-                .backdrop
-                .as_mut()
-                .is_some_and(|backdrop| backdrop.expire())
-            {
-                resources.backdrop = None;
-            }
+        if crate::fast::frame::draw_batches(self, scene)? {
+            return Ok(());
         }
-        let mut blurs = scene.backdrop_blurs.iter().peekable();
 
         let annotation = self
             .devices
@@ -551,14 +381,6 @@ impl DirectXRenderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
         for batch in scene.batches() {
-            // Scene batching must split at each blur order. Snapshot before
-            // primitives at that order, so nested blurs include earlier glass.
-            if blurs.peek().is_some() {
-                let order = batch.first_order(scene);
-                while blurs.peek().is_some_and(|blur| blur.order <= order) {
-                    self.draw_backdrop_blur(blurs.next().unwrap())?;
-                }
-            }
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
@@ -597,10 +419,85 @@ impl DirectXRenderer {
                 )
             })?;
         }
-        for blur in blurs {
-            self.draw_backdrop_blur(blur)?;
-        }
         Ok(())
+    }
+
+    /// Render `scene` to an offscreen CPU image **without presenting** so
+    /// the window need never be shown or visible (the macOS headless path
+    /// goes through MetalRenderer; this is the Windows analogue). Draws into
+    /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
+    /// texture, maps it, and converts BGRA to RGBA.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn render_to_image(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<image::RgbaImage> {
+        // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
+        // tile references from the previous device; drawing before the forced
+        // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
+        anyhow::ensure!(
+            !self.skip_draws,
+            "render_to_image unavailable while recovering from a lost device"
+        );
+        self.render(scene, background_appearance)?;
+
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device = &devices.device;
+        let context = &devices.device_context;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let render_target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+
+        // A CPU-readable copy of the render target.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { render_target.GetDesc(&mut desc) };
+        let width = desc.Width;
+        let height = desc.Height;
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..desc
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
+        let staging = staging.context("creating staging texture")?;
+        unsafe { context.CopyResource(&staging, render_target) };
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let row_bytes = (width as usize) * 4;
+        let mut pixels = vec![0u8; row_bytes * height as usize];
+        // SAFETY: `Map` succeeded, so `pData` points at `RowPitch * height`
+        // readable bytes for as long as the mapping is held, and `RowPitch >=
+        // row_bytes` (it only ever adds trailing padding). `pixels` is sized
+        // `row_bytes * height`, so every copy stays in bounds on both sides,
+        // and the regions cannot overlap (`pixels` is a fresh allocation).
+        unsafe {
+            let src = mapped.pData as *const u8;
+            for row in 0..height as usize {
+                let s = src.add(row * mapped.RowPitch as usize);
+                let d = pixels.as_mut_ptr().add(row * row_bytes);
+                std::ptr::copy_nonoverlapping(s, d, row_bytes);
+            }
+            context.Unmap(&staging, 0);
+        }
+        // The render target is BGRA; image::RgbaImage expects RGBA.
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(width, height, pixels)
+            .context("Failed to build RgbaImage from staging readback")
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
@@ -611,32 +508,12 @@ impl DirectXRenderer {
         }
         self.width = width;
         self.height = height;
+        crate::fast::layers::release_tiles(self);
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
-        if let Some(overlay) = self.overlay.as_mut() {
-            Self::resize_resources(devices, &mut overlay.resources, width, height)?;
-        }
         let resources = self.resources.as_mut().context("resources missing")?;
-        Self::resize_resources(devices, resources, width, height)?;
-
-        unsafe {
-            devices
-                .device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
-        }
-
-        Ok(())
-    }
-
-    fn resize_resources(
-        devices: &DirectXRendererDevices,
-        resources: &mut DirectXResources,
-        width: u32,
-        height: u32,
-    ) -> Result<()> {
-        resources.backdrop = None;
         resources.render_target.take();
         resources.render_target_view.take();
 
@@ -657,7 +534,16 @@ impl DirectXRenderer {
                 .context("Failed to resize swap chain")?;
         }
 
-        resources.recreate_resources(devices, width, height)
+        resources.recreate_resources(devices, width, height)?;
+
+        unsafe {
+            devices
+                .device_context
+                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
+        }
+        crate::fast::composition::resize(self)?;
+
+        Ok(())
     }
 
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
@@ -720,17 +606,11 @@ impl DirectXRenderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.shadow_pipeline.draw_range(
-            &devices.device,
             &devices.device_context,
-            slice::from_ref(
-                &self
-                    .resources
-                    .as_ref()
-                    .context("resources missing")?
-                    .viewport,
-            ),
-            slice::from_ref(&self.globals.global_params_buffer),
-            4,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
             start as u32,
             len as u32,
         )
@@ -742,17 +622,11 @@ impl DirectXRenderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.quad_pipeline.draw_range(
-            &devices.device,
             &devices.device_context,
-            slice::from_ref(
-                &self
-                    .resources
-                    .as_ref()
-                    .context("resources missing")?
-                    .viewport,
-            ),
-            slice::from_ref(&self.globals.global_params_buffer),
-            4,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
             start as u32,
             len as u32,
         )
@@ -798,8 +672,6 @@ impl DirectXRenderer {
 
         self.pipelines.path_rasterization_pipeline.draw(
             &devices.device_context,
-            slice::from_ref(&resources.viewport),
-            slice::from_ref(&self.globals.global_params_buffer),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             vertices.len() as u32,
             1,
@@ -862,8 +734,6 @@ impl DirectXRenderer {
         self.pipelines.path_sprite_pipeline.draw_with_texture(
             &devices.device_context,
             slice::from_ref(&resources.path_intermediate_srv),
-            slice::from_ref(&resources.viewport),
-            slice::from_ref(&self.globals.global_params_buffer),
             slice::from_ref(&self.globals.sampler),
             sprites.len() as u32,
         )
@@ -874,13 +744,12 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
         self.pipelines.underline_pipeline.draw_range(
-            &devices.device,
             &devices.device_context,
-            slice::from_ref(&resources.viewport),
-            slice::from_ref(&self.globals.global_params_buffer),
-            4,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
             start as u32,
             len as u32,
         )
@@ -896,14 +765,16 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.mono_sprites.draw_range_with_texture(
-            &devices.device,
             &devices.device_context,
             &texture_view,
-            slice::from_ref(&resources.viewport),
-            slice::from_ref(&self.globals.global_params_buffer),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
@@ -920,14 +791,16 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device,
             &devices.device_context,
             &texture_view,
-            slice::from_ref(&resources.viewport),
-            slice::from_ref(&self.globals.global_params_buffer),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
@@ -944,14 +817,16 @@ impl DirectXRenderer {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device,
             &devices.device_context,
             &texture_view,
-            slice::from_ref(&resources.viewport),
-            slice::from_ref(&self.globals.global_params_buffer),
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
@@ -1046,7 +921,6 @@ impl DirectXResources {
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
-            backdrop: None,
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
@@ -1160,7 +1034,7 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
@@ -1182,18 +1056,8 @@ impl DirectComposition {
 
 impl DirectXGlobalElements {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let global_params_buffer = unsafe {
-            let desc = D3D11_BUFFER_DESC {
-                ByteWidth: std::mem::size_of::<GlobalParams>() as u32,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                ..Default::default()
-            };
-            let mut buffer = None;
-            device.CreateBuffer(&desc, None, Some(&mut buffer))?;
-            buffer
-        };
+        let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
+        let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
@@ -1215,6 +1079,7 @@ impl DirectXGlobalElements {
 
         Ok(Self {
             global_params_buffer,
+            batch_params_buffer,
             sampler,
         })
     }
@@ -1222,23 +1087,32 @@ impl DirectXGlobalElements {
 
 #[derive(Debug, Default)]
 #[repr(C)]
-struct GlobalParams {
-    gamma_ratios: [f32; 4],
-    viewport_size: [f32; 2],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
-    is_bgr: u32,
-    _pad: [u32; 3],
+pub(crate) struct GlobalParams {
+    pub(crate) gamma_ratios: [f32; 4],
+    pub(crate) viewport_size: [f32; 2],
+    pub(crate) grayscale_enhanced_contrast: f32,
+    pub(crate) subpixel_enhanced_contrast: f32,
+    pub(crate) is_bgr: u32,
+    pub(crate) _pad: [u32; 3],
 }
 
-struct PipelineState<T> {
-    label: &'static str,
-    vertex: ID3D11VertexShader,
-    fragment: ID3D11PixelShader,
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct BatchParams {
+    start_index: u32,
+    _padding: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<BatchParams>() == 16);
+
+pub(crate) struct PipelineState<T> {
+    pub(crate) label: &'static str,
+    pub(crate) vertex: ID3D11VertexShader,
+    pub(crate) fragment: ID3D11PixelShader,
     buffer: ID3D11Buffer,
-    buffer_size: usize,
-    view: Option<ID3D11ShaderResourceView>,
-    blend_state: ID3D11BlendState,
+    pub(crate) buffer_size: usize,
+    pub(crate) view: Option<ID3D11ShaderResourceView>,
+    pub(crate) blend_state: ID3D11BlendState,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -1273,14 +1147,24 @@ impl<T> PipelineState<T> {
         })
     }
 
-    fn update_buffer(
+    pub(crate) fn update_buffer(
         &mut self,
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
         data: &[T],
     ) -> Result<()> {
         if self.buffer_size < data.len() {
-            let new_buffer_size = data.len().next_power_of_two();
+            let element_size = std::mem::size_of::<T>();
+            let required_size = std::mem::size_of_val(data);
+            anyhow::ensure!(
+                required_size <= MAX_INSTANCE_BUFFER_SIZE,
+                "{} buffer needs {required_size} bytes, above the maximum of {MAX_INSTANCE_BUFFER_SIZE}",
+                self.label
+            );
+            let new_buffer_size = data
+                .len()
+                .next_power_of_two()
+                .min(MAX_INSTANCE_BUFFER_SIZE / element_size);
             log::debug!(
                 "Updating {} buffer size from {} to {}",
                 self.label,
@@ -1299,8 +1183,6 @@ impl<T> PipelineState<T> {
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
-        viewport: &[D3D11_VIEWPORT],
-        global_params: &[Option<ID3D11Buffer>],
         topology: D3D_PRIMITIVE_TOPOLOGY,
         vertex_count: u32,
         instance_count: u32,
@@ -1309,10 +1191,8 @@ impl<T> PipelineState<T> {
             device_context,
             slice::from_ref(&self.view),
             topology,
-            viewport,
             &self.vertex,
             &self.fragment,
-            global_params,
             &self.blend_state,
         );
         unsafe {
@@ -1325,8 +1205,6 @@ impl<T> PipelineState<T> {
         &self,
         device_context: &ID3D11DeviceContext,
         texture: &[Option<ID3D11ShaderResourceView>],
-        viewport: &[D3D11_VIEWPORT],
-        global_params: &[Option<ID3D11Buffer>],
         sampler: &[Option<ID3D11SamplerState>],
         instance_count: u32,
     ) -> Result<()> {
@@ -1334,10 +1212,8 @@ impl<T> PipelineState<T> {
             device_context,
             slice::from_ref(&self.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            viewport,
             &self.vertex,
             &self.fragment,
-            global_params,
             &self.blend_state,
         );
         unsafe {
@@ -1352,51 +1228,52 @@ impl<T> PipelineState<T> {
 
     fn draw_range(
         &self,
-        device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
-        viewport: &[D3D11_VIEWPORT],
-        global_params: &[Option<ID3D11Buffer>],
-        vertex_count: u32,
+        batch_params_buffer: &ID3D11Buffer,
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
-        let view = create_buffer_view_range(device, &self.buffer, first_instance, instance_count)?;
+        anyhow::ensure!(
+            first_instance as usize + instance_count as usize <= self.buffer_size,
+            "DirectX instance range exceeds the {} buffer",
+            self.label
+        );
+        update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
             device_context,
-            slice::from_ref(&view),
+            slice::from_ref(&self.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            viewport,
             &self.vertex,
             &self.fragment,
-            global_params,
             &self.blend_state,
         );
         unsafe {
-            device_context.DrawInstanced(vertex_count, instance_count, 0, 0);
+            device_context.DrawInstanced(4, instance_count, 0, 0);
         }
         Ok(())
     }
 
     fn draw_range_with_texture(
         &self,
-        device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
         texture: &[Option<ID3D11ShaderResourceView>],
-        viewport: &[D3D11_VIEWPORT],
-        global_params: &[Option<ID3D11Buffer>],
+        batch_params_buffer: &ID3D11Buffer,
         sampler: &[Option<ID3D11SamplerState>],
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
-        let view = create_buffer_view_range(device, &self.buffer, first_instance, instance_count)?;
+        anyhow::ensure!(
+            first_instance as usize + instance_count as usize <= self.buffer_size,
+            "DirectX instance range exceeds the {} buffer",
+            self.label
+        );
+        update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
             device_context,
-            slice::from_ref(&view),
+            slice::from_ref(&self.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            viewport,
             &self.vertex,
             &self.fragment,
-            global_params,
             &self.blend_state,
         );
         unsafe {
@@ -1411,17 +1288,17 @@ impl<T> PipelineState<T> {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct PathRasterizationSprite {
-    xy_position: Point<ScaledPixels>,
-    st_position: Point<f32>,
-    color: Background,
-    bounds: Bounds<ScaledPixels>,
+pub(crate) struct PathRasterizationSprite {
+    pub(crate) xy_position: Point<ScaledPixels>,
+    pub(crate) st_position: Point<f32>,
+    pub(crate) color: Background,
+    pub(crate) bounds: Bounds<ScaledPixels>,
 }
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct PathSprite {
-    bounds: Bounds<ScaledPixels>,
+pub(crate) struct PathSprite {
+    pub(crate) bounds: Bounds<ScaledPixels>,
 }
 
 impl Drop for DirectXRenderer {
@@ -1438,7 +1315,7 @@ fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
 
-fn create_swap_chain_for_composition(
+pub(crate) fn create_swap_chain_for_composition(
     dxgi_factory: &IDXGIFactory6,
     device: &ID3D11Device,
     width: u32,
@@ -1516,7 +1393,14 @@ fn create_resources(
         create_path_intermediate_texture(&devices.device, width, height)?;
     let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
         create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
-    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
+    let viewport = D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: width as f32,
+        Height: height as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
     Ok((
         render_target,
         render_target_view,
@@ -1529,7 +1413,7 @@ fn create_resources(
 }
 
 #[inline]
-fn create_render_target_and_its_view(
+pub(crate) fn create_render_target_and_its_view(
     swap_chain: &IDXGISwapChain1,
     device: &ID3D11Device,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
@@ -1540,7 +1424,7 @@ fn create_render_target_and_its_view(
 }
 
 #[inline]
-fn create_path_intermediate_texture(
+pub(crate) fn create_path_intermediate_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -1573,7 +1457,7 @@ fn create_path_intermediate_texture(
 }
 
 #[inline]
-fn create_path_intermediate_msaa_texture_and_view(
+pub(crate) fn create_path_intermediate_msaa_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -1601,20 +1485,6 @@ fn create_path_intermediate_msaa_texture_and_view(
     let mut msaa_view = None;
     unsafe { device.CreateRenderTargetView(&msaa_texture, None, Some(&mut msaa_view))? };
     Ok((msaa_texture, Some(msaa_view.unwrap())))
-}
-
-#[inline]
-fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -> D3D11_VIEWPORT {
-    let viewport = [D3D11_VIEWPORT {
-        TopLeftX: 0.0,
-        TopLeftY: 0.0,
-        Width: width,
-        Height: height,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    }];
-    unsafe { device_context.RSSetViewports(Some(&viewport)) };
-    viewport[0]
 }
 
 #[inline]
@@ -1650,7 +1520,6 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    // Source-over alpha preserves the native backdrop through translucent layers.
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
@@ -1712,7 +1581,6 @@ fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11Ble
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    // Source-over alpha preserves the native backdrop through translucent layers.
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
@@ -1738,6 +1606,22 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
         Ok(shader.unwrap())
     }
+}
+
+#[inline]
+fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
+    const { assert!(std::mem::size_of::<T>() != 0 && std::mem::size_of::<T>().is_multiple_of(16)) };
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: std::mem::size_of::<T>() as u32,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut buffer = None;
+    unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
+    Ok(buffer)
 }
 
 #[inline]
@@ -1770,32 +1654,6 @@ fn create_buffer_view(
 }
 
 #[inline]
-fn create_buffer_view_range(
-    device: &ID3D11Device,
-    buffer: &ID3D11Buffer,
-    first_element: u32,
-    num_elements: u32,
-) -> Result<Option<ID3D11ShaderResourceView>> {
-    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_UNKNOWN,
-        ViewDimension: D3D11_SRV_DIMENSION_BUFFER,
-        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-            Buffer: D3D11_BUFFER_SRV {
-                Anonymous1: D3D11_BUFFER_SRV_0 {
-                    FirstElement: first_element,
-                },
-                Anonymous2: D3D11_BUFFER_SRV_1 {
-                    NumElements: num_elements,
-                },
-            },
-        },
-    };
-    let mut view = None;
-    unsafe { device.CreateShaderResourceView(buffer, Some(&desc), Some(&mut view)) }?;
-    Ok(view)
-}
-
-#[inline]
 fn update_buffer<T>(
     device_context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
@@ -1811,25 +1669,36 @@ fn update_buffer<T>(
 }
 
 #[inline]
+pub(crate) fn update_batch_start(
+    device_context: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    first_instance: u32,
+) -> Result<()> {
+    update_buffer(
+        device_context,
+        buffer,
+        &[BatchParams {
+            start_index: first_instance,
+            _padding: [0; 3],
+        }],
+    )
+}
+
+#[inline]
 fn set_pipeline_state(
     device_context: &ID3D11DeviceContext,
     buffer_view: &[Option<ID3D11ShaderResourceView>],
     topology: D3D_PRIMITIVE_TOPOLOGY,
-    viewport: &[D3D11_VIEWPORT],
     vertex_shader: &ID3D11VertexShader,
     fragment_shader: &ID3D11PixelShader,
-    global_params: &[Option<ID3D11Buffer>],
     blend_state: &ID3D11BlendState,
 ) {
     unsafe {
         device_context.VSSetShaderResources(1, Some(buffer_view));
         device_context.PSSetShaderResources(1, Some(buffer_view));
         device_context.IASetPrimitiveTopology(topology);
-        device_context.RSSetViewports(Some(viewport));
         device_context.VSSetShader(vertex_shader, None);
         device_context.PSSetShader(fragment_shader, None);
-        device_context.VSSetConstantBuffers(0, Some(global_params));
-        device_context.PSSetConstantBuffers(0, Some(global_params));
         device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
     }
 }
@@ -1843,7 +1712,7 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-const BUFFER_COUNT: usize = 3;
+pub(crate) const BUFFER_COUNT: usize = 3;
 
 pub(crate) mod shader_resources {
     use anyhow::Result;
@@ -1859,8 +1728,6 @@ pub(crate) mod shader_resources {
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
-        BackdropPass,
-        BackdropComposite,
         Quad,
         Shadow,
         Underline,
@@ -1869,7 +1736,6 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
-        EmojiRasterization,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1911,14 +1777,6 @@ pub(crate) mod shader_resources {
         #[cfg(not(debug_assertions))]
         fn from_bytes(module: ShaderModule, target: ShaderTarget) -> Self {
             let bytes = match module {
-                ShaderModule::BackdropPass => match target {
-                    ShaderTarget::Vertex => BACKDROP_PASS_VERTEX_BYTES,
-                    ShaderTarget::Fragment => BACKDROP_PASS_FRAGMENT_BYTES,
-                },
-                ShaderModule::BackdropComposite => match target {
-                    ShaderTarget::Vertex => BACKDROP_COMPOSITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => BACKDROP_COMPOSITE_FRAGMENT_BYTES,
-                },
                 ShaderModule::Quad => match target {
                     ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
                     ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
@@ -1951,10 +1809,6 @@ pub(crate) mod shader_resources {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
                 },
-                ShaderModule::EmojiRasterization => match target {
-                    ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
-                },
             };
             Self { inner: bytes }
         }
@@ -1965,12 +1819,6 @@ pub(crate) mod shader_resources {
         unsafe {
             use windows::Win32::Graphics::{
                 Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
-            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
-                "color_text_raster.hlsl"
-            } else {
-                "shaders.hlsl"
             };
 
             let entry = format!(
@@ -1989,8 +1837,9 @@ pub(crate) mod shader_resources {
             let mut compile_blob = None;
             let mut error_blob = None;
             let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(&format!("src/{}", shader_name))
+                .join("src/shaders.hlsl")
                 .canonicalize()?;
+            let shader_path = crate::fast::rounded_clip::shader_path(shader_path, env!("OUT_DIR"));
 
             let entry_point = PCSTR::from_raw(entry.as_ptr());
             let target_cstr = PCSTR::from_raw(target.as_ptr());
@@ -2033,8 +1882,6 @@ pub(crate) mod shader_resources {
     impl ShaderModule {
         pub fn as_str(self) -> &'static str {
             match self {
-                ShaderModule::BackdropPass => "backdrop_pass",
-                ShaderModule::BackdropComposite => "backdrop_composite",
                 ShaderModule::Quad => "quad",
                 ShaderModule::Shadow => "shadow",
                 ShaderModule::Underline => "underline",
@@ -2043,7 +1890,6 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
-                ShaderModule::EmojiRasterization => "emoji_rasterization",
             }
         }
     }
