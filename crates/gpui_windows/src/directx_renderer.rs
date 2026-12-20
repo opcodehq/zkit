@@ -28,6 +28,9 @@ pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSI
 pub(crate) const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
 const PATH_MULTISAMPLE_COUNT: u32 = 4;
+
+mod backdrop;
+use backdrop::BackdropResources;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 pub(crate) struct FontInfo {
@@ -45,6 +48,7 @@ pub(crate) struct DirectXRenderer {
     pub(crate) globals: DirectXGlobalElements,
     pub(crate) pipelines: DirectXRenderPipelines,
     pub(crate) direct_composition: Option<DirectComposition>,
+    backdrop_source: Option<ID3D11Texture2D>,
     font_info: &'static FontInfo,
 
     pub(crate) width: u32,
@@ -72,6 +76,7 @@ pub(crate) struct DirectXRendererDevices {
 }
 
 pub(crate) struct DirectXResources {
+    backdrop: Option<BackdropResources>,
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
@@ -195,6 +200,7 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            backdrop_source: None,
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
@@ -371,8 +377,16 @@ impl DirectXRenderer {
             _ => [0.0f32; 4],
         })?;
         self.upload_scene_buffers(scene)?;
-        if crate::fast::frame::draw_batches(self, scene)? {
-            return Ok(());
+        if scene.backdrop_blurs.is_empty() {
+            if let Some(resources) = self.resources.as_mut()
+                && let Some(backdrop) = resources.backdrop.as_mut()
+                && backdrop.expire()
+            {
+                resources.backdrop = None;
+            }
+            if crate::fast::frame::draw_batches(self, scene)? {
+                return Ok(());
+            }
         }
 
         let annotation = self
@@ -380,7 +394,14 @@ impl DirectXRenderer {
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+        let mut blurs = scene.backdrop_blurs.iter().peekable();
         for batch in scene.batches() {
+            if blurs.peek().is_some() {
+                let order = batch.first_order(scene);
+                while blurs.peek().is_some_and(|blur| blur.order <= order) {
+                    self.draw_backdrop_blur(blurs.next().unwrap())?;
+                }
+            }
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
@@ -921,6 +942,7 @@ impl DirectXResources {
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
+            backdrop: None,
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
@@ -1736,6 +1758,8 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        BackdropPass,
+        BackdropComposite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1808,6 +1832,14 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropPass => match target {
+                    ShaderTarget::Vertex => BACKDROP_PASS_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_PASS_FRAGMENT_BYTES,
+                },
+                ShaderModule::BackdropComposite => match target {
+                    ShaderTarget::Vertex => BACKDROP_COMPOSITE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => BACKDROP_COMPOSITE_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1890,6 +1922,8 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::BackdropPass => "backdrop_pass",
+                ShaderModule::BackdropComposite => "backdrop_composite",
             }
         }
     }

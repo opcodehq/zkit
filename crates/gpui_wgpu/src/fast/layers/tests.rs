@@ -279,6 +279,8 @@ fn composite_and_compare(harness: &mut Harness, translation: (f32, f32), paths: 
             ),
             content_mask: ContentMask { bounds: viewport },
             corner_radii: Corners::default(),
+            fade: Default::default(),
+            alpha_mask: Default::default(),
             tile: AtlasTile {
                 texture_id: layer_tile_texture_id(key),
                 tile_id: layer_tile_id(tile),
@@ -460,6 +462,8 @@ fn rasterize_and_assemble(harness: &mut Harness, content: Scene, tiles: &[(i32, 
             bounds,
             content_mask: ContentMask { bounds },
             corner_radii: Corners::default(),
+            fade: Default::default(),
+            alpha_mask: Default::default(),
             tile: AtlasTile {
                 texture_id: layer_tile_texture_id(key),
                 tile_id: layer_tile_id(tile),
@@ -631,6 +635,9 @@ fn add_content(
         color: Hsla::from(rgba(0xffffffff)),
         tile: mono,
         transformation: TransformationMatrix::unit(),
+            fade: Default::default(),
+            blur: 0.0,
+            pad2: 0.0,
     });
     if !harness.dual_source_blending {
         eprintln!("no dual-source blending: subpixel sprites left out");
@@ -644,6 +651,9 @@ fn add_content(
             color: Hsla::from(rgba(0x000000ff)),
             tile: subpixel,
             transformation: TransformationMatrix::unit(),
+            fade: Default::default(),
+            blur: 0.0,
+            pad2: 0.0,
         });
     }
     scene.insert_primitive(PolychromeSprite {
@@ -654,6 +664,8 @@ fn add_content(
         bounds: at(300., 500., 20., 20.),
         content_mask: mask(clip),
         corner_radii: Corners::all(ScaledPixels(4.)),
+            fade: Default::default(),
+            alpha_mask: Default::default(),
         tile: image_tile(harness),
     });
 }
@@ -717,6 +729,9 @@ fn add_covered_paths(
         color: Hsla::from(rgba(0xff8800ff)),
         tile: glyph_tile(harness, 1, false),
         transformation: TransformationMatrix::unit(),
+            fade: Default::default(),
+            blur: 0.0,
+            pad2: 0.0,
     });
     let mut path = Path::new(point(px(250. + ox), px(360. + oy)));
     path.line_to(point(px(290.5 + ox), px(372. + oy)));

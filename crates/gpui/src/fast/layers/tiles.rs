@@ -46,6 +46,22 @@ pub(crate) fn tile_hashes(
                     hash_primitive(&translate_primitive(primitive, origin), &tile, hasher);
                 });
             }
+            PaintOperation::BackdropBlur(blur) => {
+                let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+                for_tiles(&mut hashers, visible, tile_size, |hasher, origin| {
+                    hasher.write_u8(3);
+                    hasher.write_u32(blur.native_material);
+                    hasher.write_u32(blur.blur_radius.0.to_bits());
+                    hash_clipped(
+                        &Bounds {
+                            origin: blur.bounds.origin + origin,
+                            size: blur.bounds.size,
+                        },
+                        &tile,
+                        hasher,
+                    );
+                });
+            }
             PaintOperation::StartLayer(bounds) => {
                 open_layers.push(*bounds);
                 for_tiles(&mut hashers, *bounds, tile_size, |hasher, origin| {
@@ -115,6 +131,11 @@ pub(crate) fn part_tile_hashes(
             }
             PaintOperation::StartLayer(_) => hasher.write_u8(1),
             PaintOperation::EndLayer => hasher.write_u8(2),
+            PaintOperation::BackdropBlur(blur) => {
+                hasher.write_u8(3);
+                hasher.write_u32(blur.native_material);
+                hasher.write_u32(blur.blur_radius.0.to_bits());
+            }
             PaintOperation::FastRoundedClip(clip) => clip.hash(&mut hasher),
         }
     }

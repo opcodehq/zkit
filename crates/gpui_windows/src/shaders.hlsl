@@ -42,6 +42,49 @@ struct Edges {
     float left;
 };
 
+struct EdgeFadeParams {
+    float top_y;
+    float bottom_y;
+    float band_top;
+    float band_bottom;
+    float left_x;
+    float right_x;
+    float band_left;
+    float band_right;
+    float clip_left;
+    float clip_top;
+    float clip_right;
+    float clip_bottom;
+    float clip_radius;
+    float clip_pad;
+};
+
+float edge_fade_alpha(float2 position, EdgeFadeParams fade) {
+    float ramp = 1.0;
+    if (fade.band_top > 0.0) {
+        ramp = min(ramp, clamp((position.y - fade.top_y) / fade.band_top, 0.0, 1.0));
+    }
+    if (fade.band_bottom > 0.0) {
+        ramp = min(ramp, clamp((fade.bottom_y - position.y) / fade.band_bottom, 0.0, 1.0));
+    }
+    if (fade.band_left > 0.0) {
+        ramp = min(ramp, clamp((position.x - fade.left_x) / fade.band_left, 0.0, 1.0));
+    }
+    if (fade.band_right > 0.0) {
+        ramp = min(ramp, clamp((fade.right_x - position.x) / fade.band_right, 0.0, 1.0));
+    }
+    float alpha = ramp * ramp;
+    if (fade.clip_right > fade.clip_left) {
+        float2 half_size = float2(fade.clip_right - fade.clip_left, fade.clip_bottom - fade.clip_top) * 0.5;
+        float2 center = float2(fade.clip_left, fade.clip_top) + half_size;
+        float radius = min(fade.clip_radius, min(half_size.x, half_size.y));
+        float2 q = abs(position - center) - half_size + radius;
+        float distance = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        alpha *= saturate(0.5 - distance);
+    }
+    return alpha;
+}
+
 struct Hsla {
     float h;
     float s;
@@ -508,6 +551,7 @@ struct Quad {
     Hsla border_color;
     Corners corner_radii;
     Edges border_widths;
+    EdgeFadeParams fade;
 };
 
 struct QuadVertexOutput {
@@ -561,6 +605,9 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     Quad quad = quads[input.quad_id];
     float4 background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
     input.background_solid, input.background_color0, input.background_color1);
+
+    float edge_fade = edge_fade_alpha(input.position.xy, quad.fade);
+    background_color.a *= edge_fade;
 
     bool unrounded = quad.corner_radii.top_left == 0.0 &&
         quad.corner_radii.top_right == 0.0 &&
@@ -668,6 +715,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     float4 color = background_color;
     if (border_sdf < antialias_threshold) {
         float4 border_color = input.border_color;
+        border_color.a *= edge_fade;
         // Dashed border logic when border_style == 1
         if (quad.border_style == 1) {
             // Position along the perimeter in "dash space", where each dash
@@ -1146,12 +1194,16 @@ struct MonochromeSprite {
     Bounds content_mask;
     Hsla color;
     TransformationMatrix transformation;
+    EdgeFadeParams fade;
+    float blur;
+    float pad2;
 };
 
 struct MonochromeSpriteVertexOutput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
+    nointerpolation uint sprite_id: TEXCOORD0;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1159,6 +1211,7 @@ struct MonochromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
+    nointerpolation uint sprite_id: TEXCOORD0;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1171,21 +1224,62 @@ MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexI
     float4 device_position =
         to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
     float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
-    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
+    float blur_pad = 3.0 * sprite.blur;
+    float2 tile_position;
+    if (blur_pad > 0.0) {
+        float2 vertex_atlas_size;
+        t_sprite.GetDimensions(vertex_atlas_size.x, vertex_atlas_size.y);
+        float2 quad_size = sprite.bounds.size;
+        float2 unpadded_size = max(quad_size - 2.0 * blur_pad, float2(1e-6, 1e-6));
+        float2 tile_px = (unit_vertex * quad_size - blur_pad) * (float2(sprite.tile.bounds.size) / unpadded_size);
+        tile_position = (float2(sprite.tile.bounds.origin) + tile_px) / vertex_atlas_size;
+    } else {
+        tile_position = to_tile_position(unit_vertex, sprite.tile);
+    }
     float4 color = hsla_to_rgba(sprite.color);
 
     MonochromeSpriteVertexOutput output;
     output.position = device_position;
     output.tile_position = tile_position;
     output.color = color;
+    output.sprite_id = sprite_id;
     output.clip_distance = clip_distance;
     return output;
 }
 
 float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
+    MonochromeSprite sprite = mono_sprites[input.sprite_id];
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
+    if (sprite.blur > 0.0) {
+        float sigma = sprite.blur;
+        float2 atlas_size;
+        t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+        float2 texel = 1.0 / atlas_size;
+        float2 tile_min = float2(sprite.tile.bounds.origin) / atlas_size;
+        float2 tile_max = tile_min + float2(sprite.tile.bounds.size) / atlas_size;
+        float2 tile_mid = 0.5 * (tile_min + tile_max);
+        float2 inset_min = min(tile_min + 0.5 * texel, tile_mid);
+        float2 inset_max = max(tile_max - 0.5 * texel, tile_mid);
+        int radius = min(int(ceil(3.0 * sigma)), 12);
+        float accum = 0.0;
+        float total = 0.0;
+        for (int y = -radius; y <= radius; y++) {
+            for (int x = -radius; x <= radius; x++) {
+                float2 offset = float2(float(x), float(y));
+                float weight = exp(-dot(offset, offset) / (2.0 * sigma * sigma));
+                float2 uv = input.tile_position + offset * texel;
+                float tap = 0.0;
+                if (all(uv >= tile_min) && all(uv <= tile_max)) {
+                    tap = t_sprite.SampleLevel(s_sprite, clamp(uv, inset_min, inset_max), 0.0).r;
+                }
+                accum += weight * tap;
+                total += weight;
+            }
+        }
+        sample = accum / max(total, 1e-6);
+    }
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
-    return float4(input.color.rgb, input.color.a * alpha_corrected);
+    return float4(input.color.rgb, input.color.a * alpha_corrected * edge_fade_alpha(input.position.xy, sprite.fade));
 }
 
 MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
@@ -1193,15 +1287,17 @@ MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID,
 }
 
 SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
+    MonochromeSprite sprite = mono_sprites[input.sprite_id];
     float3 sample = t_sprite.Sample(s_sprite, input.tile_position).rgb;
     if (is_bgr) {
         sample = sample.bgr;
     }
     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float fade = edge_fade_alpha(input.position.xy, sprite.fade);
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected, 1.0f);
+    output.alpha = float4(input.color.a * fade * alpha_corrected, 1.0f);
     return output;
 }
 
@@ -1210,6 +1306,29 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 **              Polychrome sprites
 **
 */
+
+struct ImageAlphaMaskParams {
+    Bounds bounds;
+    float radius;
+    float feather;
+    float clearance;
+    float bottom_y;
+    float bottom_feather;
+    float pad;
+};
+
+float image_mask_alpha(float2 position, ImageAlphaMaskParams mask) {
+    if (mask.feather <= 0.0) return 1.0;
+    float2 half_size = mask.bounds.size * 0.5;
+    float2 center = mask.bounds.origin + half_size;
+    float2 q = abs(position - center) - half_size + mask.radius;
+    float distance = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - mask.radius;
+    float alpha = smoothstep(0.0, mask.feather, distance - mask.clearance);
+    if (mask.bottom_feather > 0.0) {
+        alpha = min(alpha, smoothstep(0.0, mask.bottom_feather, mask.bottom_y - position.y));
+    }
+    return alpha;
+}
 
 struct PolychromeSprite {
     uint order;
@@ -1220,6 +1339,8 @@ struct PolychromeSprite {
     Bounds bounds;
     Bounds content_mask;
     Corners corner_radii;
+    EdgeFadeParams fade;
+    ImageAlphaMaskParams alpha_mask;
 };
 
 struct PolychromeSpriteVertexOutput {
@@ -1264,6 +1385,85 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance);
+    color.a *= sprite.opacity * saturate(0.5 - distance) *
+        edge_fade_alpha(input.position.xy, sprite.fade) *
+        image_mask_alpha(input.position.xy, sprite.alpha_mask);
     return color;
+}
+
+// Lazy within-window backdrop passes. b1 mirrors directx_renderer/backdrop.rs.
+cbuffer BackdropParams: register(b1) {
+    Bounds backdrop_bounds;
+    Corners backdrop_corners;
+    Bounds backdrop_clip;
+    float4 backdrop_source;
+    float4 backdrop_kernel;
+    float4 backdrop_weights[33];
+};
+
+struct BackdropVertex {
+    float4 position: SV_Position;
+    float2 uv: TEXCOORD0;
+};
+
+BackdropVertex backdrop_pass_vertex(uint vertex_id: SV_VertexID) {
+    float2 uv = float2(vertex_id & 1u, (vertex_id >> 1u) & 1u);
+    BackdropVertex output;
+    output.position = float4(uv * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+    output.uv = uv;
+    return output;
+}
+
+float4 backdrop_pass_fragment(BackdropVertex input): SV_Target {
+    float sigma = clamp(backdrop_kernel.z, 1., 64.);
+    int radius = min(int(ceil(3. * sigma)), 192);
+    float2 step_uv = backdrop_kernel.xy;
+    float4 sum = 0.;
+    if (radius <= 128) {
+        if (backdrop_kernel.w == 1.) {
+            sum = t_sprite.SampleLevel(s_sprite, input.uv, 0.) * backdrop_weights[0].x;
+            [loop] for (int k = 1; k <= radius; k += 2) {
+                uint index = uint(k);
+                float a = backdrop_weights[index >> 2u][index & 3u];
+                float b = backdrop_weights[(index + 1u) >> 2u][(index + 1u) & 3u];
+                float weight = a + b;
+                float2 offset = (float(k) + b / weight) * step_uv;
+                sum += t_sprite.SampleLevel(s_sprite, input.uv + offset, 0.) * weight;
+                sum += t_sprite.SampleLevel(s_sprite, input.uv - offset, 0.) * weight;
+            }
+        } else {
+            [loop] for (int k = -radius; k <= radius; ++k) {
+                uint index = uint(abs(k));
+                float weight = backdrop_weights[index >> 2u][index & 3u];
+                sum += t_sprite.SampleLevel(s_sprite, input.uv + float(k) * step_uv, 0.) * weight;
+            }
+        }
+        return sum;
+    }
+    float total_weight = 0.;
+    [loop] for (int k = -radius; k <= radius; ++k) {
+        float weight = exp(-float(k) * float(k) / (2. * sigma * sigma));
+        sum += t_sprite.SampleLevel(s_sprite, input.uv + float(k) * step_uv, 0.) * weight;
+        total_weight += weight;
+    }
+    return sum / total_weight;
+}
+
+BackdropVertex backdrop_composite_vertex(uint vertex_id: SV_VertexID) {
+    float2 uv = float2(vertex_id & 1u, (vertex_id >> 1u) & 1u);
+    BackdropVertex output;
+    float2 position = backdrop_bounds.origin + uv * backdrop_bounds.size;
+    output.position = float4(position / global_viewport_size * float2(2., -2.) + float2(-1., 1.), 0., 1.);
+    output.uv = uv;
+    return output;
+}
+
+float4 backdrop_composite_fragment(BackdropVertex input): SV_Target {
+    float2 position = input.position.xy;
+    if (any(position < backdrop_clip.origin) || any(position >= backdrop_clip.origin + backdrop_clip.size)
+        || quad_sdf(position, backdrop_bounds, backdrop_corners) > 0.) {
+        discard;
+    }
+    float2 uv = (position - backdrop_source.xy) / backdrop_source.zw;
+    return t_sprite.SampleLevel(s_sprite, uv, 0.);
 }

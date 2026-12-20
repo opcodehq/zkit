@@ -69,6 +69,10 @@ mod apple_build {
             "SurfaceInputIndex".into(),
             "SurfaceBounds".into(),
             "TransformationMatrix".into(),
+            "EdgeFadeParams".into(),
+            "ImageAlphaMaskParams".into(),
+            "BackdropBlur".into(),
+            "BackdropBlurInputIndex".into(),
         ]);
         config.no_includes = true;
         config.enumeration.prefix_with_name = true;
@@ -107,7 +111,10 @@ mod apple_build {
     /// build-script runtime against this crate's manifest dir, so no checkout
     /// path is baked into a compiled artifact (which corgi rejects).
     fn find_gpui_crate_dir() -> PathBuf {
-        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/fast/release_gpui")
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .parent()
+            .expect("gpui_apple has parent crates directory")
+            .join("gpui")
     }
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header

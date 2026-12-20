@@ -19,17 +19,6 @@ impl<E> AccessibilityId<E> {
     }
 }
 
-impl<E> IntoElement for AccessibilityId<E>
-where
-    E: Element,
-{
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<E> Element for AccessibilityId<E>
 where
     E: Element,

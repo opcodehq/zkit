@@ -92,12 +92,17 @@ pub(crate) fn compile(scene: &mut Scene) {
                         padding: 0,
                         bounds: Default::default(),
                     },
+                    fade: Default::default(),
+                    alpha_mask: Default::default(),
                 });
             }
             PaintOperation::Primitive(primitive) => stack
                 .last_mut()
                 .unwrap()
                 .insert_primitive(primitive.clone()),
+            PaintOperation::BackdropBlur(blur) => {
+                stack.last_mut().unwrap().insert_backdrop_blur(*blur)
+            }
             PaintOperation::StartLayer(bounds) => stack.last_mut().unwrap().push_layer(*bounds),
             PaintOperation::EndLayer => stack.last_mut().unwrap().pop_layer(),
         }

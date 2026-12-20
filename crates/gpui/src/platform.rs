@@ -620,6 +620,12 @@ pub trait Platform: 'static {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
+    /// Write clipboard data and observe completion before performing a destructive cut.
+    /// Initiate this while handling the user's copy or cut gesture.
+    fn write_to_clipboard_async(&self, item: ClipboardItem) -> Task<Result<()>> {
+        self.write_to_clipboard(item);
+        Task::ready(Ok(()))
+    }
 
     /// Reads the clipboard, resolving once its contents are available.
     ///
@@ -1276,6 +1282,18 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// Native composition handles exposed to host child surfaces between
+/// GPUI's base plane and its overlay plane (Windows DirectComposition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeComposition {
+    /// The device that owns the layer.
+    pub device: *mut std::ffi::c_void,
+    /// The container beneath GPUI's overlay plane and above its base plane.
+    pub layer: *mut std::ffi::c_void,
+    /// Changes when GPU recovery recreates the device; remount children.
+    pub generation: u64,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1365,6 +1383,24 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+
+    /// Paint deferred content above native child surfaces when supported.
+    fn draw_layered(&self, scene: &Scene, _overlay_start: usize, _capture_input: bool) {
+        self.draw(scene);
+    }
+
+    /// Enable a transparent scene plane above native children, once per window.
+    fn enable_scene_overlay(&self) -> Result<()> {
+        anyhow::bail!("Native scene overlays are unavailable on this platform")
+    }
+
+    /// Where native children composite between the base and overlay planes.
+    /// Available on Windows once [`Self::enable_scene_overlay`] succeeded.
+    fn native_composition(&self) -> Option<NativeComposition> {
+        None
+    }
+
+    fn completed_frame(&self) {}
     fn draw_composed(&self, scene: crate::fast::composition::ComposedScene<'_>) {
         crate::fast::composition::draw_uncomposed(self, scene)
     }

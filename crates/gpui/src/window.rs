@@ -840,6 +840,49 @@ impl HitboxId {
     }
 }
 
+/// Per-pixel edge fade scope (see [`Window::with_edge_fade`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeFade {
+    /// The faded region, in window coordinates.
+    pub bounds: Bounds<Pixels>,
+    /// Ramp height inside each active edge.
+    pub band: Pixels,
+    /// Per-edge override of [`Self::band`] for the top edge (`None` = `band`).
+    pub band_top: Option<Pixels>,
+    /// Per-edge override of [`Self::band`] for the bottom edge.
+    pub band_bottom: Option<Pixels>,
+    /// Per-edge override of [`Self::band`] for the left edge.
+    pub band_left: Option<Pixels>,
+    /// Per-edge override of [`Self::band`] for the right edge.
+    pub band_right: Option<Pixels>,
+    /// Fade primitives approaching the region's top edge.
+    pub top: bool,
+    /// Fade primitives approaching the region's bottom edge.
+    pub bottom: bool,
+    /// Fade primitives approaching the region's left edge.
+    pub left: bool,
+    /// Fade primitives approaching the region's right edge.
+    pub right: bool,
+}
+
+impl EdgeFade {
+    fn top_band(&self) -> f32 {
+        self.band_top.unwrap_or(self.band).0.max(1.0)
+    }
+
+    fn bottom_band(&self) -> f32 {
+        self.band_bottom.unwrap_or(self.band).0.max(1.0)
+    }
+
+    fn left_band(&self) -> f32 {
+        self.band_left.unwrap_or(self.band).0.max(1.0)
+    }
+
+    fn right_band(&self) -> f32 {
+        self.band_right.unwrap_or(self.band).0.max(1.0)
+    }
+}
+
 /// A rectangular region that potentially blocks hitboxes inserted prior.
 /// See [Window::insert_hitbox] for more details.
 #[derive(Clone, Debug, Deref)]
@@ -1059,6 +1102,9 @@ pub(crate) struct Frame {
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    pub(crate) overlay_scene_start: usize,
+    pub(crate) overlay_capture_input: bool,
+    pub(crate) presentation_callbacks: Vec<Rc<dyn Fn()>>,
     pub(crate) fast_composition_starts: crate::fast::composition::SurfaceStarts,
     pub(crate) fast_composition_input: crate::fast::composition::SurfaceInput,
     pub(crate) hitboxes: Vec<Hitbox>,
@@ -1120,6 +1166,9 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            overlay_scene_start: 0,
+            overlay_capture_input: false,
+            presentation_callbacks: Vec::new(),
             fast_composition_starts: crate::fast::composition::SurfaceStarts::default(),
             fast_composition_input: crate::fast::composition::SurfaceInput::default(),
             hitboxes: Vec::new(),
@@ -1150,6 +1199,9 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.overlay_scene_start = 0;
+        self.overlay_capture_input = false;
+        self.presentation_callbacks.clear();
         crate::fast::composition::SurfaceStarts::clear(&mut self.fast_composition_starts);
         self.input_handlers.clear();
         self.tooltip_requests.clear();
@@ -1278,6 +1330,8 @@ pub struct Window {
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    pub(crate) edge_fade: Option<EdgeFade>,
+    pub(crate) rounded_clip: Option<(Bounds<Pixels>, Pixels)>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2420,6 +2474,8 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            edge_fade: None,
+            rounded_clip: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -3968,12 +4024,33 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    /// Enable native-child compositing beneath deferred GPUI overlays.
+    pub fn enable_scene_overlay(&self) -> Result<()> {
+        self.platform_window.enable_scene_overlay()
+    }
+
+    /// The composition layer native children mount into, when supported.
+    pub fn native_composition(&self) -> Option<crate::NativeComposition> {
+        self.platform_window.native_composition()
+    }
+
+    /// Schedule a native-view update from an element's paint pass.
+    pub fn on_present(&mut self, callback: impl Fn() + 'static) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame
+            .presentation_callbacks
+            .push(Rc::new(callback));
+    }
+
     #[profiling::function]
     fn present(&mut self) {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        for callback in &self.rendered_frame.presentation_callbacks {
+            callback();
+        }
         crate::fast::composition::present(self);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
@@ -4124,6 +4201,10 @@ impl Window {
         self.paint_inspector(inspector_element, cx);
 
         crate::fast::composition::begin_overlay(self);
+        self.next_frame.overlay_scene_start = self.next_frame.scene.len();
+        self.next_frame.overlay_capture_input = !self.next_frame.deferred_draws.is_empty()
+            || prompt_element.is_some()
+            || active_drag_element.is_some();
         self.paint_deferred_draws(cx);
 
         if let Some(mut prompt_element) = prompt_element {
@@ -5082,6 +5163,150 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     ///
+    /// Executes the provided function with a per-pixel [`EdgeFade`] applied.
+    pub fn with_edge_fade<R>(
+        &mut self,
+        fade: Option<EdgeFade>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(fade) = fade else {
+            return f(self);
+        };
+        if !(fade.top || fade.bottom || fade.left || fade.right) {
+            return f(self);
+        }
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let previous = self.edge_fade.replace(fade);
+        let result = f(self);
+        self.edge_fade = previous;
+        result
+    }
+
+    /// Executes `f` with painting clipped to `bounds` with rounded corners of `radius`.
+    pub fn with_rounded_clip<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        radius: Pixels,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let previous = self.rounded_clip.replace((bounds, radius));
+        let result = self.with_content_mask(Some(ContentMask { bounds }), f);
+        self.rounded_clip = previous;
+        result
+    }
+
+    pub(crate) fn scaled_edge_fade(&self) -> crate::EdgeFadeParams {
+        let scale = self.scale_factor();
+        let mut params = self.scaled_fade_ramp(scale);
+        if let Some((bounds, radius)) = self.rounded_clip {
+            params.clip_left = bounds.left().0 * scale;
+            params.clip_top = bounds.top().0 * scale;
+            params.clip_right = bounds.right().0 * scale;
+            params.clip_bottom = bounds.bottom().0 * scale;
+            params.clip_radius = radius.0 * scale;
+        }
+        params
+    }
+
+    fn scaled_fade_ramp(&self, scale: f32) -> crate::EdgeFadeParams {
+        let Some(fade) = &self.edge_fade else {
+            return Default::default();
+        };
+        if !(fade.top || fade.bottom || fade.left || fade.right) {
+            return Default::default();
+        }
+        crate::EdgeFadeParams {
+            top_y: fade.bounds.top().0 * scale,
+            bottom_y: fade.bounds.bottom().0 * scale,
+            band_top: if fade.top {
+                fade.top_band() * scale
+            } else {
+                0.0
+            },
+            band_bottom: if fade.bottom {
+                fade.bottom_band() * scale
+            } else {
+                0.0
+            },
+            left_x: fade.bounds.left().0 * scale,
+            right_x: fade.bounds.right().0 * scale,
+            band_left: if fade.left {
+                fade.left_band() * scale
+            } else {
+                0.0
+            },
+            band_right: if fade.right {
+                fade.right_band() * scale
+            } else {
+                0.0
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Paint a within-window backdrop blur region inside `bounds` with `corner_radii`.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+    ) {
+        self.paint_material(bounds, corner_radii, blur_radius, None);
+    }
+
+    /// Paint a native material beneath deferred content on macOS, with a GPU
+    /// backdrop-blur fallback elsewhere.
+    pub fn paint_native_material(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+        material: crate::NativeMaterial,
+        appearance: WindowAppearance,
+    ) {
+        let dark = matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let tag = material as u32 | if dark { 0x100 } else { 0x200 };
+        self.paint_material(bounds, corner_radii, blur_radius, Some(tag));
+    }
+
+    fn paint_material(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        blur_radius: Pixels,
+        native_material: Option<u32>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        let content_mask = self.content_mask().scale(scale_factor);
+        self.next_frame.scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: bounds.scale(scale_factor),
+            corner_radii: corner_radii.scale(scale_factor),
+            content_mask,
+            color: crate::transparent_black(),
+            element_bounds: bounds.scale(scale_factor),
+            element_corner_radii: corner_radii.scale(scale_factor),
+            inset: 0,
+            pad: 0,
+        });
+        self.next_frame
+            .scene
+            .insert_backdrop_blur(crate::BackdropBlur {
+                native_material: native_material.unwrap_or(0),
+                order: 0,
+                blur_radius: blur_radius.scale(scale_factor),
+                bounds: bounds.scale(scale_factor),
+                content_mask,
+                corner_radii: corner_radii.scale(scale_factor),
+            });
+    }
+
     /// Note that the `quad.corner_radii` are allowed to exceed the bounds, creating sharp corners
     /// where the circular arcs meet. This will not display well when combined with dashed borders.
     /// Use `Corners::clamp_radii_for_quad_size` if the radii should fit within the bounds.
@@ -5100,6 +5325,7 @@ impl Window {
             corner_radii: quad.corner_radii.scale(self.scale_factor()),
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            fade: self.scaled_edge_fade(),
         };
 
         if !quad.background.is_transparent() {
@@ -5276,6 +5502,9 @@ impl Window {
                     color: color.opacity(element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    fade: self.scaled_edge_fade(),
+                    blur: 0.0,
+                    pad2: 0.0,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5286,8 +5515,83 @@ impl Window {
                     color: color.opacity(element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    fade: self.scaled_edge_fade(),
+                    blur: 0.0,
+                    pad2: 0.0,
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Paints a monochrome glyph with an arbitrary 2D transformation and optional Gaussian blur.
+    pub fn paint_glyph_transformed(
+        &mut self,
+        origin: Point<Pixels>,
+        font_id: FontId,
+        glyph_id: GlyphId,
+        font_size: Pixels,
+        color: Hsla,
+        transformation: TransformationMatrix,
+        blur: Pixels,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let element_opacity = self.element_opacity();
+        let scale_factor = self.scale_factor();
+        let glyph_origin = origin.scale(scale_factor);
+        let (integer_origin, subpixel_variant) = crate::fast::glyphs::quantize_origin(glyph_origin);
+        let dilation = self.text_system().glyph_dilation_for_color(color);
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size,
+            subpixel_variant,
+            scale_factor,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation,
+        };
+
+        let raster_bounds = self.text_system().raster_bounds(&params)?;
+        if !raster_bounds.is_zero() {
+            let tile = self
+                .sprite_atlas
+                .get_or_insert_with(params.clone().into(), &mut || {
+                    let (size, bytes) = self.text_system().rasterize_glyph(&params)?;
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })?
+                .expect("Callback above only errors or returns Some");
+            let blur_px = (blur.0 * scale_factor).max(0.0);
+            let blur_pad = ScaledPixels((blur_px * 3.0).ceil());
+            let glyph_bounds = Bounds {
+                origin: integer_origin + raster_bounds.origin.map(Into::into),
+                size: tile.bounds.size.map(Into::into),
+            };
+            let bounds = Bounds {
+                origin: point(
+                    glyph_bounds.origin.x - blur_pad,
+                    glyph_bounds.origin.y - blur_pad,
+                ),
+                size: size(
+                    glyph_bounds.size.width + blur_pad + blur_pad,
+                    glyph_bounds.size.height + blur_pad + blur_pad,
+                ),
+            };
+            let content_mask = self.snapped_content_mask();
+
+            self.next_frame.scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color: color.opacity(element_opacity),
+                tile,
+                transformation,
+                fade: self.scaled_edge_fade(),
+                blur: blur_px,
+                pad2: 0.0,
+            });
         }
         Ok(())
     }
@@ -5370,6 +5674,8 @@ impl Window {
                 content_mask,
                 tile,
                 opacity,
+                fade: self.scaled_edge_fade(),
+                alpha_mask: Default::default(),
             });
         }
         Ok(())
@@ -5435,6 +5741,9 @@ impl Window {
             color: color.opacity(element_opacity),
             tile,
             transformation,
+            fade: self.scaled_edge_fade(),
+            blur: 0.0,
+            pad2: 0.0,
         });
 
         Ok(())
@@ -5542,6 +5851,105 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
+            fade: self.scaled_edge_fade(),
+            alpha_mask: Default::default(),
+        });
+        Ok(())
+    }
+
+    /// Paint the `visible` rect of an image whose fitted box is `fitted`.
+    pub fn paint_image_fitted(
+        &mut self,
+        visible: Bounds<Pixels>,
+        fitted: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_fitted_masked(
+            visible,
+            fitted,
+            corner_radii,
+            data,
+            frame_index,
+            grayscale,
+            None,
+        )
+    }
+
+    /// Paint a fitted image with an optional window-space alpha exclusion.
+    pub fn paint_image_fitted_masked(
+        &mut self,
+        visible: Bounds<Pixels>,
+        fitted: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        alpha_mask: Option<crate::ImageAlphaMask>,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        let crop = (visible != fitted).then_some((visible, fitted));
+        let bounds = self.snap_bounds(visible);
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index,
+        };
+
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(params.into(), &mut || {
+                Ok(Some((
+                    data.size(frame_index),
+                    Cow::Borrowed(
+                        data.as_bytes(frame_index)
+                            .expect("It's the caller's job to pass a valid frame index"),
+                    ),
+                )))
+            })?
+            .expect("Callback above only returns Some");
+
+        let tile = match crop {
+            Some((visible, fitted)) => {
+                let fw = f32::from(fitted.size.width).max(1.0);
+                let fh = f32::from(fitted.size.height).max(1.0);
+                let fx = (f32::from(visible.origin.x) - f32::from(fitted.origin.x)) / fw;
+                let fy = (f32::from(visible.origin.y) - f32::from(fitted.origin.y)) / fh;
+                let fsw = f32::from(visible.size.width) / fw;
+                let fsh = f32::from(visible.size.height) / fh;
+                let mut tile = tile;
+                let tw = tile.bounds.size.width.0 as f32;
+                let th = tile.bounds.size.height.0 as f32;
+                tile.bounds.origin.x =
+                    DevicePixels(tile.bounds.origin.x.0 + (fx * tw).round() as i32);
+                tile.bounds.origin.y =
+                    DevicePixels(tile.bounds.origin.y.0 + (fy * th).round() as i32);
+                tile.bounds.size.width = DevicePixels((fsw * tw).round().max(1.0) as i32);
+                tile.bounds.size.height = DevicePixels((fsh * th).round().max(1.0) as i32);
+                tile
+            }
+            None => tile,
+        };
+
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii.scale(self.scale_factor());
+        let opacity = self.element_opacity();
+
+        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: grayscale.into(),
+            bounds,
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+            fade: self.scaled_edge_fade(),
+            alpha_mask: alpha_mask
+                .map(|mask| mask.scale(self.scale_factor()))
+                .unwrap_or_default(),
         });
         Ok(())
     }

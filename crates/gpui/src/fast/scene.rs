@@ -266,6 +266,7 @@ pub(crate) fn sort_in_drawing_order(scene: &mut Scene) {
     sort_sprites!(subpixel_sprites);
     sort_sprites!(polychrome_sprites);
     sort!(surfaces, |surface: &PaintSurface| surface.order);
+    scene.backdrop_blurs.sort_by_key(|blur| blur.order);
 }
 
 #[cfg(test)]

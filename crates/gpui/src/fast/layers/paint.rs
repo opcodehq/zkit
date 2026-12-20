@@ -511,6 +511,8 @@ pub(crate) fn insert_tile_quads(
                 },
                 content_mask: ContentMask { bounds: viewport },
                 corner_radii: Corners::default(),
+                fade: Default::default(),
+                alpha_mask: Default::default(),
                 tile: AtlasTile {
                     texture_id,
                     tile_id: layer_tile_id(coord),
@@ -656,6 +658,16 @@ pub(crate) fn draw_into_frame<'a>(
                 let mut primitive = translate_primitive(primitive, delta);
                 clip_primitive(&mut primitive, viewports);
                 scene.insert_primitive(primitive);
+            }
+            PaintOperation::BackdropBlur(blur) => {
+                let mut blur = *blur;
+                blur.bounds.origin = blur.bounds.origin + delta;
+                blur.content_mask.bounds = Bounds {
+                    origin: blur.content_mask.bounds.origin + delta,
+                    size: blur.content_mask.bounds.size,
+                }
+                .intersect(&viewport);
+                scene.insert_backdrop_blur(blur);
             }
             PaintOperation::StartLayer(bounds) => {
                 let bounds = Bounds {
@@ -916,6 +928,12 @@ fn translated_scene(scene: &Scene, delta: Point<ScaledPixels>) -> Scene {
         match operation {
             PaintOperation::Primitive(primitive) => {
                 translated.insert_primitive(translate_primitive(primitive, delta))
+            }
+            PaintOperation::BackdropBlur(blur) => {
+                let mut blur = *blur;
+                blur.bounds.origin = blur.bounds.origin + delta;
+                blur.content_mask.bounds.origin = blur.content_mask.bounds.origin + delta;
+                translated.insert_backdrop_blur(blur);
             }
             PaintOperation::StartLayer(bounds) => translated.push_layer(Bounds {
                 origin: bounds.origin + delta,

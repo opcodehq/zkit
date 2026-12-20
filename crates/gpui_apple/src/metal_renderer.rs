@@ -3,12 +3,18 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
+    AtlasTextureId, BackdropBlur, Background, Bounds, ContentMask, DevicePixels, PaintSurface,
+    Path, Point, PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
-use objc2::{Message, rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    Message, class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+};
+#[link(name = "MetalPerformanceShaders", kind = "framework")]
+unsafe extern "C" {}
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
@@ -27,8 +33,9 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
+use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::MTLRegion;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
@@ -143,6 +150,13 @@ pub struct MetalRenderer {
     pub(crate) paths_rasterization_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     path_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_blur_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    backdrop_scratch: Option<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )>,
+    backdrop_kernels: Vec<(f32, *mut AnyObject)>,
+    blur_free_frames: u32,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -359,6 +373,14 @@ impl MetalRenderer {
             "shadow_fragment",
             MTLPixelFormat::BGRA8Unorm,
         )?;
+        let backdrop_blur_pipeline_state = build_pipeline_state_no_blend(
+            &device,
+            &library,
+            "backdrop_blur",
+            "backdrop_blur_vertex",
+            "backdrop_blur_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
         let quads_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -433,6 +455,10 @@ impl MetalRenderer {
             paths_rasterization_pipeline_state,
             path_sprites_pipeline_state,
             shadows_pipeline_state,
+            backdrop_blur_pipeline_state,
+            backdrop_scratch: None,
+            backdrop_kernels: Vec::new(),
+            blur_free_frames: 0,
             quads_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
@@ -868,16 +894,24 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
-            self,
-            scene,
-            instance_bindings,
-            writer,
-            texture,
-            viewport_size,
-            surface_textures,
-        )? {
-            return Ok(command_buffer);
+        if scene.backdrop_blurs.is_empty() {
+            self.blur_free_frames = self.blur_free_frames.saturating_add(1);
+            if self.blur_free_frames >= 30 {
+                self.release_backdrop_resources();
+            }
+            if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
+                self,
+                scene,
+                instance_bindings,
+                writer,
+                texture,
+                viewport_size,
+                surface_textures,
+            )? {
+                return Ok(command_buffer);
+            }
+        } else {
+            self.blur_free_frames = 0;
         }
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
@@ -898,7 +932,87 @@ impl MetalRenderer {
             }),
         )?;
 
+        let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
         for batch in scene.batches() {
+            while pending_blurs
+                .peek()
+                .is_some_and(|blur| blur.order <= batch.first_order(scene))
+            {
+                let blur = *pending_blurs.next().unwrap();
+                let sigma = blur.blur_radius.0.max(1.0);
+                let padding = (sigma * 3.0).ceil() + 2.0;
+                let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+                let drawable_width = texture.width() as i64;
+                let drawable_height = texture.height() as i64;
+                let x0 = ((visible.origin.x.0 - padding).floor() as i64).max(0);
+                let y0 = ((visible.origin.y.0 - padding).floor() as i64).max(0);
+                let x1 = (((visible.origin.x.0 + visible.size.width.0) + padding).ceil() as i64)
+                    .min(drawable_width);
+                let y1 = (((visible.origin.y.0 + visible.size.height.0) + padding).ceil() as i64)
+                    .min(drawable_height);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                command_encoder.endEncoding();
+                let (scratch, blurred) = self.ensure_backdrop_scratch(
+                    (x1 - x0) as usize,
+                    (y1 - y0) as usize,
+                    drawable_width as usize,
+                    drawable_height as usize,
+                    texture.pixelFormat(),
+                )?;
+                let copy_x = x0.min(drawable_width - scratch.width() as i64).max(0) as usize;
+                let copy_y = y0.min(drawable_height - scratch.height() as i64).max(0) as usize;
+                if let Some(blit) = command_buffer.blitCommandEncoder() {
+                    // SAFETY: copy region is clamped inside both source and destination textures.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            texture,
+                            0,
+                            0,
+                            MTLOrigin { x: copy_x, y: copy_y, z: 0 },
+                            MTLSize { width: scratch.width(), height: scratch.height(), depth: 1 },
+                            &scratch,
+                            0,
+                            0,
+                            MTLOrigin { x: 0, y: 0, z: 0 },
+                        );
+                    }
+                    blit.endEncoding();
+                }
+                let kernel = self.ensure_gaussian_kernel(sigma);
+                // SAFETY: MPSImageGaussianBlur encodes onto valid Metal command buffer and textures.
+                unsafe {
+                    let cmd_ptr: *const ProtocolObject<dyn MTLCommandBuffer> = &*command_buffer;
+                    let src_ptr: *const ProtocolObject<dyn MTLTexture> = &*scratch;
+                    let dst_ptr: *const ProtocolObject<dyn MTLTexture> = &*blurred;
+                    let _: () = msg_send![
+                        kernel,
+                        encodeToCommandBuffer: cmd_ptr as *mut AnyObject,
+                        sourceTexture: src_ptr as *mut AnyObject,
+                        destinationTexture: dst_ptr as *mut AnyObject
+                    ];
+                }
+                command_encoder = new_command_encoder_for_texture(
+                    &command_buffer,
+                    texture,
+                    viewport_size,
+                    None,
+                )?;
+                let source_rect = [
+                    copy_x as f32,
+                    copy_y as f32,
+                    scratch.width() as f32,
+                    scratch.height() as f32,
+                ];
+                self.draw_backdrop_blur(
+                    &blur,
+                    source_rect,
+                    viewport_size,
+                    &blurred,
+                    &command_encoder,
+                );
+            }
             match batch {
                 PrimitiveBatch::Shadows(range) => {
                     self.draw_shadows(range, instance_bindings, viewport_size, &command_encoder)
@@ -1059,6 +1173,144 @@ impl MetalRenderer {
 
         command_encoder.endEncoding();
         Ok(true)
+    }
+
+    fn release_backdrop_resources(&mut self) {
+        self.backdrop_scratch = None;
+        for (_, kernel) in self.backdrop_kernels.drain(..) {
+            // SAFETY: kernel was retained via alloc/initWithDevice.
+            unsafe {
+                let _: () = msg_send![kernel, release];
+            }
+        }
+    }
+
+    fn ensure_backdrop_scratch(
+        &mut self,
+        needed_width: usize,
+        needed_height: usize,
+        drawable_width: usize,
+        drawable_height: usize,
+        pixel_format: MTLPixelFormat,
+    ) -> Result<(
+        Retained<ProtocolObject<dyn MTLTexture>>,
+        Retained<ProtocolObject<dyn MTLTexture>>,
+    )> {
+        let reusable = self.backdrop_scratch.as_ref().is_some_and(|(s, _)| {
+            s.pixelFormat() == pixel_format
+                && s.width() >= needed_width
+                && s.width() <= drawable_width
+                && s.height() >= needed_height
+                && s.height() <= drawable_height
+        });
+        if !reusable {
+            const QUANTUM: usize = 256;
+            let width = (needed_width.div_ceil(QUANTUM) * QUANTUM)
+                .min(drawable_width)
+                .max(1);
+            let height = (needed_height.div_ceil(QUANTUM) * QUANTUM)
+                .min(drawable_height)
+                .max(1);
+            let make_tex = |usage: MTLTextureUsage| -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+                let desc = MTLTextureDescriptor::new();
+                // SAFETY: dimensions are >= 1.
+                unsafe {
+                    desc.setWidth(width);
+                    desc.setHeight(height);
+                }
+                desc.setPixelFormat(pixel_format);
+                desc.setStorageMode(MTLStorageMode::Private);
+                desc.setUsage(usage);
+                self.device
+                    .newTextureWithDescriptor(&desc)
+                    .context("allocating backdrop blur texture")
+            };
+            let scratch = make_tex(MTLTextureUsage::ShaderRead)?;
+            let blurred = make_tex(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite)?;
+            self.backdrop_scratch = Some((scratch, blurred));
+        }
+        let (scratch, blurred) = self.backdrop_scratch.as_ref().unwrap();
+        Ok((scratch.clone(), blurred.clone()))
+    }
+
+    fn ensure_gaussian_kernel(&mut self, sigma: f32) -> *mut AnyObject {
+        if let Some(index) = self
+            .backdrop_kernels
+            .iter()
+            .position(|(cached, _)| (*cached - sigma).abs() < 0.01)
+        {
+            return self.backdrop_kernels[index].1;
+        }
+        if self.backdrop_kernels.len() >= 4 {
+            let (_, kernel) = self.backdrop_kernels.remove(0);
+            // SAFETY: kernel was retained via alloc/initWithDevice.
+            unsafe {
+                let _: () = msg_send![kernel, release];
+            }
+        }
+        // SAFETY: MPSImageGaussianBlur is available from MetalPerformanceShaders.
+        let kernel: *mut AnyObject = unsafe {
+            let dev_ptr: *const ProtocolObject<dyn MTLDevice> = &*self.device;
+            let alloc: *mut AnyObject = msg_send![class!(MPSImageGaussianBlur), alloc];
+            let kernel: *mut AnyObject = msg_send![
+                alloc,
+                initWithDevice: dev_ptr as *mut AnyObject,
+                sigma: sigma
+            ];
+            let _: () = msg_send![kernel, setEdgeMode: 1usize];
+            kernel
+        };
+        self.backdrop_kernels.push((sigma, kernel));
+        kernel
+    }
+
+    fn draw_backdrop_blur(
+        &self,
+        blur: &BackdropBlur,
+        source_rect: [f32; 4],
+        viewport_size: Size<DevicePixels>,
+        source_texture: &ProtocolObject<dyn MTLTexture>,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        command_encoder.setRenderPipelineState(&self.backdrop_blur_pipeline_state);
+        // SAFETY: buffers and texture match backdrop_blur_vertex / backdrop_blur_fragment slots.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                BackdropBlurInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(blur).cast(),
+                mem::size_of_val(blur),
+                BackdropBlurInputIndex::Blurs as usize,
+            );
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(blur).cast(),
+                mem::size_of_val(blur),
+                BackdropBlurInputIndex::Blurs as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                BackdropBlurInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setFragmentTexture_atIndex(
+                Some(source_texture),
+                BackdropBlurInputIndex::SourceTexture as usize,
+            );
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&source_rect).cast(),
+                mem::size_of_val(&source_rect),
+                BackdropBlurInputIndex::SourceRect as usize,
+            );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                6,
+                1,
+            );
+        }
     }
 
     pub(crate) fn draw_shadows(
@@ -1595,6 +1847,35 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
+fn build_pipeline_state_no_blend(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: MTLPixelFormat,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
+        .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(pixel_format);
+    color_attachment.setBlendingEnabled(false);
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -1876,6 +2157,15 @@ enum ShadowInputIndex {
     Vertices = 0,
     Shadows = 1,
     ViewportSize = 2,
+}
+
+#[repr(C)]
+enum BackdropBlurInputIndex {
+    Vertices = 0,
+    Blurs = 1,
+    ViewportSize = 2,
+    SourceTexture = 3,
+    SourceRect = 4,
 }
 
 #[repr(C)]

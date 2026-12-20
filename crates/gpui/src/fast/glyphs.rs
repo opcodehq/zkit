@@ -224,6 +224,7 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
 
+            let fade = self.scaled_edge_fade();
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
                     order: 0,
@@ -233,6 +234,9 @@ impl Window {
                     color: color.opacity(element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    fade,
+                    blur: 0.0,
+                    pad2: 0.0,
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -243,6 +247,9 @@ impl Window {
                     color: color.opacity(element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    fade,
+                    blur: 0.0,
+                    pad2: 0.0,
                 });
             }
         }

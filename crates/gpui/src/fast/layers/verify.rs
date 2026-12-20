@@ -89,6 +89,16 @@ fn expand_layer(
                 clip_to(&mut moved, viewport);
                 scratch.insert_primitive(moved);
             }
+            PaintOperation::BackdropBlur(blur) => {
+                let mut moved = *blur;
+                moved.bounds.origin = moved.bounds.origin + translation;
+                moved.content_mask.bounds = Bounds {
+                    origin: moved.content_mask.bounds.origin + translation,
+                    size: moved.content_mask.bounds.size,
+                }
+                .intersect(viewport);
+                scratch.insert_backdrop_blur(moved);
+            }
             PaintOperation::StartLayer(bounds) => scratch.push_layer(Bounds {
                 origin: bounds.origin + translation,
                 size: bounds.size,

@@ -4,7 +4,7 @@ use gpui::{
     Capslock, DispatchEventResult, ExternalPaths, FileDropEvent, KeyDownEvent, KeyUpEvent,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point,
-    RequestFrameOptions, ScrollDelta, ScrollWheelEvent, TouchPhase, point, px,
+    RequestFrameOptions, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px,
 };
 use smallvec::smallvec;
 use wasm_bindgen::prelude::*;
@@ -139,6 +139,7 @@ impl WebWindowInner {
                 callback(RequestFrameOptions {
                     require_presentation: true,
                     force_render: true,
+                    ..Default::default()
                 });
             }
         }
@@ -275,11 +276,12 @@ impl WebWindowInner {
                 current_state.modifiers = modifiers;
             }
 
-            this.dispatch_input(PlatformInput::ScrollWheel(ScrollWheelEvent {
+            this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
                 position,
                 delta,
                 modifiers,
                 touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
             }));
         })
     }

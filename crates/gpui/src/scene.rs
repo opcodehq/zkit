@@ -51,6 +51,10 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    /// Backdrop-blur regions — deliberately OUTSIDE the primitive batch
+    /// stream: the renderer breaks its render pass at each blur's order to
+    /// snapshot the framebuffer (macOS Metal, Windows DirectX, and wGPU).
+    pub backdrop_blurs: Vec<BackdropBlur>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
     pub layers: crate::fast::layers::scene::SceneLayers,
@@ -71,6 +75,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.backdrop_blurs.clear();
         crate::fast::layers::scene::SceneLayers::clear(&mut self.layers);
     }
 
@@ -88,6 +93,21 @@ impl Scene {
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
         self.paint_operations.push(PaintOperation::EndLayer);
+    }
+
+    pub fn insert_backdrop_blur(&mut self, mut blur: BackdropBlur) {
+        let clipped_bounds = blur.bounds.intersect(&blur.content_mask.bounds);
+        if clipped_bounds.is_empty() {
+            return;
+        }
+        blur.order = self
+            .layer_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
+        self.backdrop_blurs.push(blur);
+        self.paint_operations
+            .push(PaintOperation::BackdropBlur(blur));
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -149,6 +169,7 @@ impl Scene {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::BackdropBlur(blur) => self.insert_backdrop_blur(*blur),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
                 PaintOperation::FastRoundedClip(fast_clip) => {
@@ -187,6 +208,7 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
         }
     }
 }
@@ -213,6 +235,7 @@ pub(crate) enum PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    BackdropBlur(BackdropBlur),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
     FastRoundedClip(crate::fast::rounded_clip::ClipOperation),
@@ -284,6 +307,7 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -322,11 +346,22 @@ impl<'a> Iterator for BatchIterator<'a> {
 
         let first = orders_and_kinds[0];
         let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
+        let (batch_kind, mut max_order_and_kind) = if first.0.is_some() {
             (first.1, (second.0.unwrap_or(u32::MAX), second.1))
         } else {
             return None;
         };
+
+        // Blurs run before primitives at their order. Every kind must stop
+        // before the next blur, including when no other kind remains.
+        while self
+            .backdrop_blurs_iter
+            .next_if(|blur| blur.order <= first.0.unwrap())
+            .is_some()
+        {}
+        if let Some(blur) = self.backdrop_blurs_iter.peek() {
+            max_order_and_kind = max_order_and_kind.min((blur.order, PrimitiveKind::Shadow));
+        }
 
         match batch_kind {
             PrimitiveKind::Shadow => {
@@ -497,6 +532,21 @@ pub enum PrimitiveBatch {
 }
 
 impl PrimitiveBatch {
+    /// The first draw order in this batch from the scene that produced it.
+    /// Backdrop blurs at or below this order must be applied before drawing it.
+    pub fn first_order(&self, scene: &Scene) -> DrawOrder {
+        match self {
+            Self::Shadows(range) => scene.shadows[range.start].order,
+            Self::Quads(range) => scene.quads[range.start].order,
+            Self::Paths(range) => scene.paths[range.start].order,
+            Self::Underlines(range) => scene.underlines[range.start].order,
+            Self::MonochromeSprites { range, .. } => scene.monochrome_sprites[range.start].order,
+            Self::SubpixelSprites { range, .. } => scene.subpixel_sprites[range.start].order,
+            Self::PolychromeSprites { range, .. } => scene.polychrome_sprites[range.start].order,
+            Self::Surfaces(range) => scene.surfaces[range.start].order,
+        }
+    }
+
     #[expect(missing_docs)]
     pub fn label(&self) -> String {
         match self {
@@ -530,6 +580,69 @@ impl PrimitiveBatch {
     }
 }
 
+/// Per-primitive scoped edge fade (see `Window::with_edge_fade`): the
+/// fragment shader multiplies alpha by a squared ramp measured from these
+/// window-space edges (device pixels) — a TRUE per-pixel fade, so large
+/// fills and images dissolve across the band instead of popping at their
+/// bounding-box edge. A zero band disables that edge; zeroed = no fade.
+///
+/// The same block carries the scoped rounded clip (see
+/// `Window::with_rounded_clip`): fragments outside the rounded rectangle
+/// `clip_left..clip_right` × `clip_top..clip_bottom` with `clip_radius`
+/// corners are dropped with an antialiased edge. Inactive while
+/// `clip_right <= clip_left` (zeroed).
+#[derive(Default, Debug, Copy, Clone, PartialEq)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct EdgeFadeParams {
+    pub top_y: f32,
+    pub bottom_y: f32,
+    pub band_top: f32,
+    pub band_bottom: f32,
+    pub left_x: f32,
+    pub right_x: f32,
+    pub band_left: f32,
+    pub band_right: f32,
+    pub clip_left: f32,
+    pub clip_top: f32,
+    pub clip_right: f32,
+    pub clip_bottom: f32,
+    pub clip_radius: f32,
+    /// Keeps the struct's size a multiple of 8 bytes for the WGSL mirror.
+    pub clip_pad: f32,
+}
+
+/// System material requested for a deferred GPUI surface.
+/// Native materials are currently implemented by the macOS overlay compositor.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NativeMaterial {
+    /// Liquid Glass when available, otherwise AppKit's popover vibrancy.
+    Glass = 1,
+    /// AppKit's sidebar vibrancy material.
+    Sidebar = 2,
+}
+
+/// A within-window backdrop blur region: the renderer snapshots everything
+/// painted below this order and paints it back gaussian-blurred inside the
+/// rounded bounds (frosted-glass popovers). Supported by macOS Metal,
+/// Windows DirectX, and wGPU — see
+/// [`crate::Window::paint_backdrop_blur`].
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct BackdropBlur {
+    /// AppKit material tag: low byte 0 = GPU blur, 1 = glass, 2 = sidebar.
+    /// Appearance bits: 0x100 = dark, 0x200 = light, 0 = follow system.
+    /// Kept as a u32 because this structure is also consumed by Metal.
+    pub native_material: u32,
+    pub order: DrawOrder,
+    pub blur_radius: ScaledPixels,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+}
+
 #[derive(Default, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -542,6 +655,7 @@ pub struct Quad {
     pub border_color: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
     pub border_widths: Edges<ScaledPixels>,
+    pub fade: EdgeFadeParams,
 }
 
 impl From<Quad> for Primitive {
@@ -717,6 +831,13 @@ pub struct MonochromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    pub fade: EdgeFadeParams,
+    /// Gaussian blur sigma in device pixels; 0 samples the glyph crisp.
+    /// The quad must be inflated by `3 * blur` on each side (see
+    /// `Window::paint_glyph_transformed`) so the halo has room.
+    pub blur: f32,
+    /// Keeps the struct's size a multiple of 8 bytes for the WGSL mirror.
+    pub pad2: f32,
 }
 
 impl From<MonochromeSprite> for Primitive {
@@ -736,11 +857,65 @@ pub struct SubpixelSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    pub fade: EdgeFadeParams,
+    /// Unused; keeps the layout identical to [`MonochromeSprite`].
+    pub blur: f32,
+    pub pad2: f32,
 }
 
 impl From<SubpixelSprite> for Primitive {
     fn from(sprite: SubpixelSprite) -> Self {
         Primitive::SubpixelSprite(sprite)
+    }
+}
+
+/// Smoothly exclude a rounded rectangle from an image without changing its
+/// texture. Coordinates are in window-space logical pixels, independent of UVs.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageAlphaMask {
+    /// The rounded rectangle to exclude.
+    pub bounds: Bounds<crate::Pixels>,
+    /// Corner radius, clamped to half the shorter side.
+    pub radius: crate::Pixels,
+    /// Smoothstep distance outside the exclusion. Must be positive.
+    pub feather: crate::Pixels,
+    /// Extra transparent clearance outside the rounded rectangle.
+    pub clearance: crate::Pixels,
+    /// Optional bottom edge (window y) and smoothstep fade-band height.
+    pub bottom_fade: Option<(crate::Pixels, crate::Pixels)>,
+}
+
+/// GPU representation of [`ImageAlphaMask`], in device pixels. Zero feather
+/// disables the entire mask, preserving ordinary image painting exactly.
+#[derive(Default, Copy, Clone, Debug)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct ImageAlphaMaskParams {
+    pub bounds: Bounds<ScaledPixels>,
+    pub radius: f32,
+    pub feather: f32,
+    pub clearance: f32,
+    pub bottom_y: f32,
+    pub bottom_feather: f32,
+    pub pad: f32,
+}
+
+impl ImageAlphaMask {
+    pub(crate) fn scale(self, factor: f32) -> ImageAlphaMaskParams {
+        let (bottom_y, bottom_feather) = self.bottom_fade.unwrap_or_default();
+        ImageAlphaMaskParams {
+            bounds: self.bounds.scale(factor),
+            radius: f32::from(self.radius)
+                .max(0.0)
+                .min(f32::from(self.bounds.size.width).max(0.0) * 0.5)
+                .min(f32::from(self.bounds.size.height).max(0.0) * 0.5)
+                * factor,
+            feather: f32::from(self.feather).max(0.0) * factor,
+            clearance: f32::from(self.clearance).max(0.0) * factor,
+            bottom_y: f32::from(bottom_y) * factor,
+            bottom_feather: f32::from(bottom_feather).max(0.0) * factor,
+            pad: 0.0,
+        }
     }
 }
 
@@ -756,6 +931,8 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+    pub fade: EdgeFadeParams,
+    pub alpha_mask: ImageAlphaMaskParams,
 }
 
 impl From<PolychromeSprite> for Primitive {

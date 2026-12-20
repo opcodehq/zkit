@@ -374,6 +374,8 @@ pub(crate) fn paint(
         corner_radii: Default::default(),
         tile,
         opacity: window.element_opacity(),
+        fade: window.scaled_edge_fade(),
+        alpha_mask: Default::default(),
     });
 
     Ok(())

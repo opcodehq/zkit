@@ -122,6 +122,12 @@ impl LayerFrame {
                         scene.insert_primitive(translate_primitive(primitive, delta));
                     }
                 }
+                PaintOperation::BackdropBlur(blur) => {
+                    let mut blur = *blur;
+                    blur.bounds = translate_bounds(blur.bounds, delta);
+                    blur.content_mask.bounds = translate_bounds(blur.content_mask.bounds, delta);
+                    scene.insert_backdrop_blur(blur);
+                }
                 PaintOperation::StartLayer(layer_bounds) => {
                     scene.push_layer(translate_bounds(*layer_bounds, delta))
                 }

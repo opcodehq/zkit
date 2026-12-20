@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+mod blur_kernel;
 mod cosmic_text_system;
 mod fast;
 mod wgpu_atlas;

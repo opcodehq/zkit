@@ -235,6 +235,8 @@ pub(super) fn tiled_scene(
         bounds,
         content_mask: gpui::ContentMask { bounds: mask },
         corner_radii: Default::default(),
+        fade: Default::default(),
+        alpha_mask: Default::default(),
         tile: gpui::AtlasTile {
             texture_id: gpui::layer_tile_texture_id(frame.key),
             tile_id: gpui::layer_tile_id(coord),
