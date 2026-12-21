@@ -457,7 +457,7 @@ impl DirectXRenderer {
         }
         let split = overlay_start.min(scene.len());
         if split == scene.len() {
-            self.draw_scene(scene, background_appearance)?;
+            self.render(scene, background_appearance)?;
             self.present()?;
             self.overlay.as_mut().unwrap().set_attached(false)?;
         } else {
@@ -467,7 +467,7 @@ impl DirectXRenderer {
             let mut overlay = Scene::default();
             overlay.replay(split..scene.len(), scene);
             overlay.finish();
-            self.draw_scene(&base, background_appearance)?;
+            self.render(&base, background_appearance)?;
             if !overlay.backdrop_blurs.is_empty() {
                 self.backdrop_source = self
                     .resources
@@ -476,7 +476,7 @@ impl DirectXRenderer {
             }
             self.swap_overlay_resources();
             let drawn = self
-                .draw_scene(&overlay, WindowBackgroundAppearance::Transparent)
+                .render(&overlay, WindowBackgroundAppearance::Transparent)
                 .and_then(|_| self.present());
             self.swap_overlay_resources();
             self.backdrop_source = None;

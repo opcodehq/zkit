@@ -230,7 +230,7 @@ impl BackdropResources {
 }
 
 impl DirectXRenderer {
-    pub(super) fn draw_backdrop_blur(&mut self, blur: &BackdropBlur) -> Result<()> {
+    pub(crate) fn draw_backdrop_blur(&mut self, blur: &BackdropBlur) -> Result<()> {
         if !blur.blur_radius.0.is_finite()
             || !valid_bounds(blur.bounds)
             || !valid_bounds(blur.content_mask.bounds)
