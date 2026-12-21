@@ -651,7 +651,11 @@ impl ListState {
 
         let start_pixel_offset = cursor.start().height + current_offset.offset_in_item;
         let new_pixel_offset = (start_pixel_offset + distance).max(px(0.));
-        if new_pixel_offset > start_pixel_offset {
+        // scroll_to can anchor an item below the viewport top using a
+        // negative offset_in_item. Even a positive distance may then land
+        // before this cursor's position: compare against the tree position,
+        // not the viewport offset, before using a forward-only seek.
+        if new_pixel_offset >= cursor.start().height {
             cursor.seek_forward(&Height(new_pixel_offset), Bias::Right);
         } else {
             cursor.seek(&Height(new_pixel_offset), Bias::Right);

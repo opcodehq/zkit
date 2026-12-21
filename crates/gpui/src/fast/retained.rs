@@ -154,6 +154,8 @@ pub(crate) struct RetainedContext {
     pub(crate) content_mask: ContentMask<Pixels>,
     pub(crate) text_style: TextStyle,
     pub(crate) opacity: f32,
+    pub(crate) edge_fade: Option<crate::EdgeFade>,
+    pub(crate) rounded_clip: Option<(Bounds<Pixels>, Pixels)>,
 }
 
 /// What it takes to lay a view out as it was laid out last frame without
@@ -645,6 +647,8 @@ impl Window {
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
+            && context.edge_fade == self.edge_fade
+            && context.rounded_clip == self.rounded_clip
     }
 
     /// Lays out the view last frame's record `previous` stands for as it was
@@ -845,6 +849,8 @@ impl Window {
         let hovers = record.hover_dependencies.clone();
         let id = record.id.clone();
         let opacity_changed = record.context.opacity.to_bits() != self.element_opacity.to_bits();
+        let paint_scope_changed = record.context.edge_fade != self.edge_fade
+            || record.context.rounded_clip != self.rounded_clip;
 
         let start = self.paint_index();
         self.reuse_paint(source.clone());
@@ -866,7 +872,7 @@ impl Window {
         // frame, which is asked for. The same goes for paint drawn again
         // under another opacity than it was painted with, as an ancestor's
         // hover style can change it after prepaint.
-        if opacity_changed || !self.hovers_unchanged(&hovers) {
+        if opacity_changed || paint_scope_changed || !self.hovers_unchanged(&hovers) {
             self.retained_state
                 .subtrees_dirty_next_frame
                 .extend(self.retained_state.subtree_stack.iter().cloned());
@@ -922,6 +928,8 @@ impl Window {
                     content_mask: ContentMask::default(),
                     text_style: TextStyle::default(),
                     opacity: 1.,
+                    edge_fade: None,
+                    rounded_clip: None,
                 }),
                 dependencies: RenderDependencies::default(),
                 own_dependencies: RenderDependencies::default(),
@@ -992,6 +1000,8 @@ impl Window {
             content_mask: self.content_mask(),
             text_style: self.text_style(),
             opacity: self.element_opacity,
+            edge_fade: self.edge_fade,
+            rounded_clip: self.rounded_clip,
         };
         let end = self.prepaint_index();
         let retained = &mut self.next_frame.retained;

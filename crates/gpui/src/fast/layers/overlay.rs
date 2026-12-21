@@ -74,12 +74,15 @@ pub(crate) fn split(
     if !painted_path {
         return None;
     }
-    // A lifted primitive cannot carry scope markers. Keep scoped paths in
-    // their recorded scene and use the retained paint replay path instead.
-    if operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::FastRoundedClip(_)))
-    {
+    // A lifted primitive cannot carry scope markers, and layers with backdrop
+    // blurs bypass tile caching to replay directly into the frame. Keep them
+    // in their recorded scene so nothing is split off and dropped.
+    if operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PaintOperation::FastRoundedClip(_) | PaintOperation::BackdropBlur(_)
+        )
+    }) {
         return None;
     }
     // Every primitive in the order the renderer draws them: by draw order,

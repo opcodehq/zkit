@@ -4097,6 +4097,16 @@ extern "C" fn blurred_view_update_layer(this: &AnyObject, _: Sel) {
         let layer: *mut AnyObject = msg_send![this, layer];
         if !layer.is_null() {
             remove_layer_background(layer);
+            // Fallback base BEHIND the backdrop sublayer. Mission Control and
+            // the Spaces switcher render window SNAPSHOTS, which omit backdrop
+            // layers entirely — with every background stripped above, the
+            // window read as fully transparent glass over the raw desktop
+            // there. An opaque dark root background is covered by the live
+            // blur in normal compositing, but keeps the snapshot reading as a
+            // solid dark surface (how stock vibrancy materials degrade).
+            let black: *mut AnyObject = msg_send![class!(NSColor), blackColor];
+            let black_cg: *mut AnyObject = msg_send![black, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: black_cg];
         }
     }
 }
@@ -4114,13 +4124,28 @@ unsafe fn remove_layer_background(layer: *mut AnyObject) {
 
         let filters: *mut AnyObject = msg_send![layer, filters];
         if !filters.is_null() {
+            // Crank the backdrop blur: the material's default gaussian radius
+            // is tuned for thin translucency; the glass shell runs a heavy
+            // scrim over it, and a wider blur under that scrim reads calmer.
+            let blur_test: *mut AnyObject = ns_string("Blur");
+            let count: NSUInteger = msg_send![filters, count];
+            for i in 0..count {
+                let filter: *mut AnyObject = msg_send![filters, objectAtIndex: i];
+                let description: *mut AnyObject = msg_send![filter, description];
+                let hit: Bool = msg_send![description, containsString: blur_test];
+                if hit == Bool::YES {
+                    let radius: *mut AnyObject =
+                        msg_send![class!(NSNumber), numberWithDouble: 60.0f64];
+                    let _: () =
+                        msg_send![filter, setValue: radius, forKey: ns_string("inputRadius")];
+                }
+            }
             // Remove the increased saturation.
             // The effect of a `CAFilter` or `CIFilter` is determined by its name, and the
             // `description` reflects its name and some parameters. Currently `NSVisualEffectView`
             // uses a `CAFilter` named "colorSaturate". If one day they switch to `CIFilter`, the
             // `description` will still contain "Saturat" ("... inputSaturation = ...").
             let test_string: *mut AnyObject = ns_string("Saturat");
-            let count: NSUInteger = msg_send![filters, count];
             for i in 0..count {
                 let filter: *mut AnyObject = msg_send![filters, objectAtIndex: i];
                 let description: *mut AnyObject = msg_send![filter, description];

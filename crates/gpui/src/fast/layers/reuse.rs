@@ -184,6 +184,12 @@ pub(crate) fn carry_paint_records(
                 (*area, moved)
             }),
     );
+    next.presentation_callbacks.extend(
+        rendered.presentation_callbacks
+            [range.start.fast.presentation_callbacks..range.end.fast.presentation_callbacks]
+            .iter()
+            .cloned(),
+    );
     next.cursor_styles.extend(
         rendered.cursor_styles[range.start.cursor_styles_index..range.end.cursor_styles_index]
             .iter()

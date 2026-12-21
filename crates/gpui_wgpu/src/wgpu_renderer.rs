@@ -243,6 +243,7 @@ pub(crate) struct WgpuResources {
     pub(crate) backdrop_blur_params_buffer: wgpu::Buffer,
     pub(crate) backdrop_blur_sampler: wgpu::Sampler,
     pub(crate) backdrop_scratch: Option<BackdropScratch>,
+    pub(crate) backdrop_frame: Option<(wgpu::Texture, wgpu::util::TextureBlitter)>,
 }
 
 struct CachedTextureBindGroup {
@@ -257,6 +258,7 @@ impl WgpuResources {
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
         self.backdrop_scratch = None;
+        self.backdrop_frame = None;
     }
 }
 
@@ -575,6 +577,19 @@ impl WgpuRenderer {
             needs_redraw: false,
         })
     }
+}
+
+fn scene_has_backdrop_blurs(scene: &Scene) -> bool {
+    if !scene.backdrop_blurs.is_empty() {
+        return true;
+    }
+    scene.layers.frames.iter().any(|frame| {
+        frame.tile_size == 0
+            && frame
+                .content
+                .scene()
+                .is_some_and(scene_has_backdrop_blurs)
+    })
 }
 
 impl WgpuRendererCore {
@@ -1347,7 +1362,7 @@ impl WgpuRenderer {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
-        let frame_view = frame
+        let surface_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let premultiplied_alpha =
@@ -1356,9 +1371,64 @@ impl WgpuRenderer {
             .surface_config
             .usage
             .contains(wgpu::TextureUsages::COPY_SRC);
-        if let Err(error) = core.render_frame_with_surface(
+        let needs_intermediate_frame =
+            !can_copy_surface && scene_has_backdrop_blurs(scene);
+        if needs_intermediate_frame {
+            let tex_size = frame.texture.size();
+            let format = self.surface_config.format;
+            if core
+                .resources
+                .backdrop_frame
+                .as_ref()
+                .is_none_or(|(texture, _)| texture.size() != tex_size)
+            {
+                let texture = core.resources.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("copyable_backdrop_frame"),
+                    size: tex_size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let blitter = wgpu::util::TextureBlitter::new(&core.resources.device, format);
+                core.resources.backdrop_frame = Some((texture, blitter));
+            }
+            let intermediate_tex = core.resources.backdrop_frame.as_ref().unwrap().0.clone();
+            let intermediate_view =
+                intermediate_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            if let Err(error) = core.render_frame_with_surface(
+                scene,
+                &intermediate_view,
+                Some(&intermediate_tex),
+                size,
+                premultiplied_alpha,
+                wgpu::Color::TRANSPARENT,
+            ) {
+                log::error!("{error:#}");
+                return false;
+            }
+            if let Some((_, blitter)) = core.resources.backdrop_frame.as_ref() {
+                let mut encoder = core
+                    .resources
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("backdrop_frame_blit"),
+                    });
+                blitter.copy(
+                    &core.resources.device,
+                    &mut encoder,
+                    &intermediate_view,
+                    &surface_view,
+                );
+                core.resources.queue.submit(Some(encoder.finish()));
+            }
+        } else if let Err(error) = core.render_frame_with_surface(
             scene,
-            &frame_view,
+            &surface_view,
             can_copy_surface.then_some(&frame.texture),
             size,
             premultiplied_alpha,
@@ -1535,6 +1605,7 @@ impl WgpuRendererCore {
                 backdrop_blur_params_buffer,
                 backdrop_blur_sampler,
                 backdrop_scratch: None,
+                backdrop_frame: None,
             },
             atlas,
             path_globals_offset,
@@ -1676,10 +1747,11 @@ impl WgpuRendererCore {
         surface_size: Size<DevicePixels>,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
-        if scene.backdrop_blurs.is_empty() {
+        if !scene_has_backdrop_blurs(scene) {
             self.blur_free_frames = self.blur_free_frames.saturating_add(1);
             if self.blur_free_frames >= SCRATCH_RELEASE_AFTER_FRAMES {
                 self.resources.backdrop_scratch = None;
+                self.resources.backdrop_frame = None;
             }
         } else {
             self.blur_free_frames = 0;
@@ -3468,20 +3540,23 @@ impl RenderingParameters {
             .find(|&n| format_features.flags.sample_count_supported(n))
             .unwrap_or(1);
 
-        let gamma = env::var("ZED_FONTS_GAMMA")
+        let gamma = env::var("ZKIT_FONTS_GAMMA")
+            .or_else(|_| env::var("ZED_FONTS_GAMMA"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.8_f32)
             .clamp(1.0, 2.2);
         let gamma_ratios = get_gamma_correction_ratios(gamma);
 
-        let grayscale_enhanced_contrast = env::var("ZED_FONTS_GRAYSCALE_ENHANCED_CONTRAST")
+        let grayscale_enhanced_contrast = env::var("ZKIT_FONTS_GRAYSCALE_ENHANCED_CONTRAST")
+            .or_else(|_| env::var("ZED_FONTS_GRAYSCALE_ENHANCED_CONTRAST"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.0_f32)
             .max(0.0);
 
-        let subpixel_enhanced_contrast = env::var("ZED_FONTS_SUBPIXEL_ENHANCED_CONTRAST")
+        let subpixel_enhanced_contrast = env::var("ZKIT_FONTS_SUBPIXEL_ENHANCED_CONTRAST")
+            .or_else(|_| env::var("ZED_FONTS_SUBPIXEL_ENHANCED_CONTRAST"))
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.5_f32)

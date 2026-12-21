@@ -894,7 +894,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if scene.backdrop_blurs.is_empty() {
+        if !scene_has_backdrop_blurs(scene) {
             self.blur_free_frames = self.blur_free_frames.saturating_add(1);
             if self.blur_free_frames >= 30 {
                 self.release_backdrop_resources();
@@ -2284,6 +2284,19 @@ impl Drop for MetalRenderer {
     fn drop(&mut self) {
         self.release_backdrop_resources();
     }
+}
+
+fn scene_has_backdrop_blurs(scene: &Scene) -> bool {
+    if !scene.backdrop_blurs.is_empty() {
+        return true;
+    }
+    scene.layers.frames.iter().any(|frame| {
+        frame.tile_size == 0
+            && frame
+                .content
+                .scene()
+                .is_some_and(scene_has_backdrop_blurs)
+    })
 }
 
 #[cfg(test)]

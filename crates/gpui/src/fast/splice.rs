@@ -258,6 +258,8 @@ struct Inherited {
     element_offset_stack: Vec<Point<Pixels>>,
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     element_opacity: f32,
+    edge_fade: Option<crate::EdgeFade>,
+    rounded_clip: Option<(Bounds<Pixels>, Pixels)>,
 }
 
 impl Window {
@@ -269,6 +271,8 @@ impl Window {
         rebuild: &Rebuild,
         content_mask: ContentMask<Pixels>,
         opacity: f32,
+        edge_fade: Option<crate::EdgeFade>,
+        rounded_clip: Option<(Bounds<Pixels>, Pixels)>,
     ) -> Inherited {
         let parent_ids = &id.ids[..id.ids.len() - 1];
         Inherited {
@@ -293,6 +297,8 @@ impl Window {
                 SmallVec::from_slice(&[rebuild.rem_size]),
             ),
             element_opacity: mem::replace(&mut self.element_opacity, opacity),
+            edge_fade: mem::replace(&mut self.edge_fade, edge_fade),
+            rounded_clip: mem::replace(&mut self.rounded_clip, rounded_clip),
         }
     }
 
@@ -303,6 +309,8 @@ impl Window {
         self.element_offset_stack = inherited.element_offset_stack;
         self.rem_size_override_stack = inherited.rem_size_override_stack;
         self.element_opacity = inherited.element_opacity;
+        self.edge_fade = inherited.edge_fade;
+        self.rounded_clip = inherited.rounded_clip;
     }
 
     /// Lays out the view `id`, dirty only because views nested in it are, as
@@ -641,7 +649,14 @@ impl Window {
         let recording = self.record_claimed_layout_keys();
         let element_states_start = self.next_frame.accessed_element_states.len();
         let dependency_recording = cx.begin_recording_dependencies();
-        let inherited = self.enter_gap(&global_id, &rebuild, context.content_mask, context.opacity);
+        let inherited = self.enter_gap(
+            &global_id,
+            &rebuild,
+            context.content_mask,
+            context.opacity,
+            context.edge_fade,
+            context.rounded_clip,
+        );
         let mut view = ViewElement::new(rebuild.view.clone()).rebuildable(rebuild.view.clone());
         view.cached_style = rebuild.cached_style.clone();
         // What its element's request for layout does, inside the view around
@@ -827,8 +842,14 @@ impl Window {
             let copied_node = parent
                 .and_then(|parent| dispatch.copied(parent))
                 .filter(|&node| self.next_frame.dispatch_tree.active_node_id() == Some(node));
-            let inherited =
-                self.enter_gap(&gap_id, &rebuild, context.content_mask, context.opacity);
+            let inherited = self.enter_gap(
+                &gap_id,
+                &rebuild,
+                context.content_mask,
+                context.opacity,
+                context.edge_fade,
+                context.rounded_clip,
+            );
             // What its element's prepaint does, inside the view around it.
             let bounds = gap
                 .bounds
@@ -1055,8 +1076,14 @@ impl Window {
 
             segments.push((cursor.clone(), self.paint_index()));
             self.reuse_paint(cursor.clone()..gap_range.start.clone());
-            let inherited =
-                self.enter_gap(&gap_id, &rebuild, context.content_mask, context.opacity);
+            let inherited = self.enter_gap(
+                &gap_id,
+                &rebuild,
+                context.content_mask,
+                context.opacity,
+                context.edge_fade,
+                context.rounded_clip,
+            );
             // What its element's paint does, inside the view around it.
             let element_id = gap.element_id();
             if let Some((node, prepaint)) = gap.prepainted.as_mut() {

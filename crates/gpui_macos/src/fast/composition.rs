@@ -390,8 +390,17 @@ pub(crate) fn draw_layered(
     base.finish();
     let mut overlay = Scene::default();
     overlay.replay(split..scene.len(), scene);
+    let overlay_blurs = overlay.backdrop_blurs.clone();
+    let has_native_materials = overlay_blurs.iter().any(|blur| blur.native_material != 0);
+    // Keep the Metal blur for non-native blurs so overlapping GPUI popovers
+    // still blur earlier overlay content, while native materials supply their
+    // own AppKit background. Strip native materials before `finish()` so
+    // nested `fast::rounded_clip` child scenes never receive them either.
+    overlay
+        .backdrop_blurs
+        .retain(|blur| blur.native_material == 0);
     overlay.finish();
-    let visible = !overlay.is_empty();
+    let visible = !overlay.is_empty() || has_native_materials;
     let active = capture_input && visible;
     let size = state.content_size();
     let scale = state.scale_factor();
@@ -412,11 +421,11 @@ pub(crate) fn draw_layered(
         let vibrancy_class = VIBRANCY_VIEW_CLASS.load(Ordering::Acquire).cast_const();
         let glass_class = GLASS_VIEW_CLASS.load(Ordering::Acquire).cast_const();
         unsafe {
-            while plane.overlay_backdrops.len() > overlay.backdrop_blurs.len() {
+            while plane.overlay_backdrops.len() > overlay_blurs.len() {
                 let view = plane.overlay_backdrops.pop().unwrap().0.as_ptr();
                 let _: () = msg_send![view, removeFromSuperview];
             }
-            for (index, blur) in overlay.backdrop_blurs.iter().enumerate() {
+            for (index, blur) in overlay_blurs.iter().enumerate() {
                 // A cached slot can change material as a surface is toggled.
                 if plane
                     .overlay_backdrops
@@ -538,20 +547,13 @@ pub(crate) fn draw_layered(
                     relativeTo: plane_view
                 ];
             }
-            while plane.overlay_backdrops.len() > overlay.backdrop_blurs.len() {
+            while plane.overlay_backdrops.len() > overlay_blurs.len() {
                 let view = plane.overlay_backdrops.pop().unwrap().0.as_ptr();
                 let _: () = msg_send![view, removeFromSuperview];
             }
         }
         active && !was_active
     };
-    // Keep the Metal blur too: overlapping GPUI popovers still need to
-    // blur earlier overlay content, while native effects supply the page.
-    // Native materials supply their own background. Blurring the base
-    // texture again in the overlay would cover the system effect.
-    overlay
-        .backdrop_blurs
-        .retain(|blur| blur.native_material == 0);
     state.renderer.draw(&base);
     let plane = state.fast_composition.scene_overlay.as_mut().unwrap();
     if visible {

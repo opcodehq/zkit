@@ -328,18 +328,27 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     fn device_id_filter() -> Option<u32> {
-        match std::env::var("ZED_DEVICE_ID") {
-            Ok(value) => parse_pci_id(&value)
-                .context("Failed to parse device ID from `ZED_DEVICE_ID` environment variable")
-                .log_err(),
-            Err(std::env::VarError::NotPresent) => None,
-            error => {
-                error
-                    .context("Failed to read value of `ZED_DEVICE_ID` environment variable")
-                    .log_err();
-                None
+        for var in ["ZKIT_DEVICE_ID", "ZED_DEVICE_ID"] {
+            match std::env::var(var) {
+                Ok(value) => {
+                    return parse_pci_id(&value)
+                        .with_context(|| {
+                            format!("Failed to parse device ID from `{var}` environment variable")
+                        })
+                        .log_err();
+                }
+                Err(std::env::VarError::NotPresent) => continue,
+                error => {
+                    error
+                        .with_context(|| {
+                            format!("Failed to read value of `{var}` environment variable")
+                        })
+                        .log_err();
+                    return None;
+                }
             }
         }
+        None
     }
 
     #[cfg(target_family = "wasm")]
