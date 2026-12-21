@@ -34,8 +34,11 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy};
-use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindowOrderingMode,
+};
+use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize, NSString};
 use parking_lot::Mutex;
 
 #[path = "composition_capture.rs"]
@@ -63,7 +66,11 @@ const NIL: Id = ptr::null_mut();
 /// The `GPUIOverlayView` class, registered by [`build_overlay_view_class`].
 static OVERLAY_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
 static SCENE_OVERLAY_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
+static BACKDROP_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
+static VIBRANCY_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
+static GLASS_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
 const SCENE_OVERLAY_CAPTURE_IVAR: &CStr = c"sceneOverlayCaptureInput";
+const BACKDROP_BLUR_RADIUS_IVAR: &CStr = c"blurRadius";
 
 /// A window's composition state: which surface the window's own view draws,
 /// and the views and renderers of its other GPUI surfaces.
@@ -120,6 +127,7 @@ struct MacSceneOverlay {
     renderer: renderer::Renderer,
     size: Option<(Size<gpui::Pixels>, f32)>,
     capture_input: Rc<Cell<bool>>,
+    overlay_backdrops: Vec<(NonNull<AnyObject>, f32, u32)>,
 }
 
 /// A GPUI surface above the base one: an overlay view and its renderer.
@@ -206,6 +214,79 @@ pub(crate) unsafe fn build_overlay_view_class() {
         AnyClass::get(c"GPUISceneOverlayView").map_or(ptr::null(), |class| class)
     };
     SCENE_OVERLAY_VIEW_CLASS.store(scene_class.cast_mut(), Ordering::Release);
+
+    let backdrop_class = if let Some(mut decl) =
+        ClassBuilder::new(c"GPUIBackdropView", class!(NSView))
+    {
+        decl.add_ivar::<f64>(BACKDROP_BLUR_RADIUS_IVAR);
+        // Within-window NSVisualEffectView materials may use a cached view
+        // image, which cannot include a layer-hosted WebKit child. Sample
+        // the compositor's live layer tree directly instead.
+        extern "C" fn backing_layer(_: &AnyObject, _: Sel) -> Id {
+            unsafe {
+                let layer: Id = msg_send![class!(CABackdropLayer), layer];
+                let _: () = msg_send![layer, setAllowsGroupBlending: Bool::YES];
+                let _: () = msg_send![layer, setAllowsGroupOpacity: Bool::YES];
+                let _: () = msg_send![layer, setIgnoresOffscreenGroups: Bool::YES];
+                let _: () = msg_send![layer, setAllowsInPlaceFiltering: Bool::NO];
+                let _: () = msg_send![layer, setScale: 0.25f64];
+                layer
+            }
+        }
+        extern "C" fn passthrough(_: &AnyObject, _: Sel, _: NSPoint) -> Id {
+            NIL
+        }
+        unsafe {
+            decl.add_method(
+                sel!(makeBackingLayer),
+                backing_layer as extern "C" fn(_, Sel) -> Id,
+            );
+            decl.add_method(
+                sel!(hitTest:),
+                passthrough as extern "C" fn(_, Sel, NSPoint) -> Id,
+            );
+        }
+        decl.register()
+    } else {
+        AnyClass::get(c"GPUIBackdropView").map_or(ptr::null(), |class| class)
+    };
+    BACKDROP_VIEW_CLASS.store(backdrop_class.cast_mut(), Ordering::Release);
+
+    // Public AppKit material views never participate in input handling:
+    // GPUI owns focus, accessibility and pointer routing for their content.
+    extern "C" fn material_hit_test(_: &AnyObject, _: Sel, _: NSPoint) -> Id {
+        NIL
+    }
+    let vibrancy_class = if let Some(mut decl) =
+        ClassBuilder::new(c"GPUIMaterialView", class!(NSVisualEffectView))
+    {
+        unsafe {
+            decl.add_method(
+                sel!(hitTest:),
+                material_hit_test as extern "C" fn(_, Sel, NSPoint) -> Id,
+            );
+        }
+        decl.register()
+    } else {
+        AnyClass::get(c"GPUIMaterialView").map_or(ptr::null(), |class| class)
+    };
+    VIBRANCY_VIEW_CLASS.store(vibrancy_class.cast_mut(), Ordering::Release);
+
+    // Runtime lookup keeps binaries launchable on macOS before Liquid Glass.
+    if let Some(glass_super) = AnyClass::get(c"NSGlassEffectView") {
+        let glass_class = if let Some(mut decl) = ClassBuilder::new(c"GPUIGlassView", glass_super) {
+            unsafe {
+                decl.add_method(
+                    sel!(hitTest:),
+                    material_hit_test as extern "C" fn(_, Sel, NSPoint) -> Id,
+                );
+            }
+            decl.register()
+        } else {
+            AnyClass::get(c"GPUIGlassView").map_or(ptr::null(), |class| class)
+        };
+        GLASS_VIEW_CLASS.store(glass_class.cast_mut(), Ordering::Release);
+    }
 }
 
 extern "C" fn dealloc_scene_overlay_view(this: &AnyObject, _: Sel) {
@@ -286,6 +367,7 @@ pub(crate) fn enable_scene_overlay(window_state: &Rc<Mutex<MacWindowState>>) -> 
         renderer,
         size: Some((size, scale)),
         capture_input,
+        overlay_backdrops: Vec::new(),
     });
     set_presents_with_transaction(&mut state, true);
     Ok(())
@@ -313,6 +395,7 @@ pub(crate) fn draw_layered(
     let active = capture_input && visible;
     let size = state.content_size();
     let scale = state.scale_factor();
+    let parent = state.native_view.as_ptr();
     let focus_chrome = {
         let plane = state.fast_composition.scene_overlay.as_mut().unwrap();
         let was_active = plane.capture_input.replace(active);
@@ -321,12 +404,160 @@ pub(crate) fn draw_layered(
             set_contents_scale(&plane.renderer, scale);
             plane.size = Some((size, scale));
         }
+        // A Metal texture cannot sample pixels from a sibling WKWebView.
+        // AppKit's within-window effects include native content in the blur.
+        // Keep these effect views below GPUI text and above native children.
+        let plane_view = plane.view.as_ptr();
+        let backdrop_class = BACKDROP_VIEW_CLASS.load(Ordering::Acquire).cast_const();
+        let vibrancy_class = VIBRANCY_VIEW_CLASS.load(Ordering::Acquire).cast_const();
+        let glass_class = GLASS_VIEW_CLASS.load(Ordering::Acquire).cast_const();
+        unsafe {
+            while plane.overlay_backdrops.len() > overlay.backdrop_blurs.len() {
+                let view = plane.overlay_backdrops.pop().unwrap().0.as_ptr();
+                let _: () = msg_send![view, removeFromSuperview];
+            }
+            for (index, blur) in overlay.backdrop_blurs.iter().enumerate() {
+                // A cached slot can change material as a surface is toggled.
+                if plane
+                    .overlay_backdrops
+                    .get(index)
+                    .is_some_and(|entry| entry.2 != blur.native_material)
+                {
+                    let old = plane.overlay_backdrops.remove(index).0.as_ptr();
+                    let _: () = msg_send![old, removeFromSuperview];
+                }
+                let view = if let Some((view, _, _)) = plane
+                    .overlay_backdrops
+                    .get(index)
+                    .filter(|entry| entry.2 == blur.native_material)
+                {
+                    view.as_ptr()
+                } else {
+                    let material_class = match blur.native_material & 0xff {
+                        1 if !glass_class.is_null() => glass_class,
+                        1 | 2 => vibrancy_class,
+                        _ => backdrop_class,
+                    };
+                    if material_class.is_null() {
+                        continue;
+                    }
+                    let view: Id = msg_send![material_class, alloc];
+                    let zero = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+                    let view: Id = msg_send![view, initWithFrame: zero];
+                    let _: () = msg_send![view, setWantsLayer: Bool::YES];
+                    if blur.native_material != 0 && material_class == vibrancy_class {
+                        let material = match blur.native_material & 0xff {
+                            2 => NSVisualEffectMaterial::Sidebar,
+                            _ => NSVisualEffectMaterial::Popover,
+                        };
+                        let _: () = msg_send![view, setMaterial: material];
+                        let _: () = msg_send![
+                            view,
+                            setBlendingMode: NSVisualEffectBlendingMode::WithinWindow
+                        ];
+                        let _: () = msg_send![
+                            view,
+                            setState: NSVisualEffectState::FollowsWindowActiveState
+                        ];
+                    }
+                    let view: Id = msg_send![view, autorelease];
+                    let _: () = msg_send![parent, addSubview: view];
+                    plane.overlay_backdrops.insert(
+                        index,
+                        (
+                            NonNull::new(view).unwrap(),
+                            blur.blur_radius.0,
+                            blur.native_material,
+                        ),
+                    );
+                    view
+                };
+                if blur.native_material != 0 {
+                    let name = match blur.native_material & 0x300 {
+                        0x100 => crate::window_appearance::NSAppearanceNameDarkAqua,
+                        0x200 => crate::window_appearance::NSAppearanceNameAqua,
+                        _ => NIL,
+                    };
+                    let appearance: Id = if name.is_null() {
+                        NIL
+                    } else {
+                        msg_send![class!(NSAppearance), appearanceNamed: name]
+                    };
+                    let _: () = msg_send![view, setAppearance: appearance];
+                }
+                let bounds = blur.bounds.intersect(&blur.content_mask.bounds);
+                let x = (bounds.origin.x.0 / scale) as f64;
+                let width = (bounds.size.width.0 / scale).max(0.) as f64;
+                let height = (bounds.size.height.0 / scale).max(0.) as f64;
+                let y = f32::from(size.height) as f64 - (bounds.origin.y.0 / scale) as f64 - height;
+                let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+                let _: () = msg_send![view, setFrame: frame];
+                let peak = &mut plane.overlay_backdrops[index].1;
+                *peak = peak.max(blur.blur_radius.0);
+                let native_radius = (blur.blur_radius.0 / scale) as f64;
+                let layer: Id = msg_send![view, layer];
+                if blur.native_material == 0 {
+                    let view_obj = &*view;
+                    let radius_ivar = ivar(view_obj, BACKDROP_BLUR_RADIUS_IVAR);
+                    if *radius_ivar.load::<f64>(view_obj) != native_radius {
+                        radius_ivar.load_ptr::<f64>(view_obj).write(native_radius);
+                        // Filters are copied into the render tree. Updating a
+                        // nested filter value alone does not invalidate that copy.
+                        let filter_type = NSString::from_str("gaussianBlur");
+                        let filter: Id =
+                            msg_send![class!(CAFilter), filterWithType: &*filter_type];
+                        let radius_value: Id =
+                            msg_send![class!(NSNumber), numberWithDouble: native_radius];
+                        let yes: Id = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+                        let key_radius = NSString::from_str("inputRadius");
+                        let key_edges = NSString::from_str("inputNormalizeEdges");
+                        let _: () =
+                            msg_send![filter, setValue: radius_value, forKey: &*key_radius];
+                        let _: () = msg_send![filter, setValue: yes, forKey: &*key_edges];
+                        let filters: Id = msg_send![class!(NSArray), arrayWithObject: filter];
+                        let _: () = msg_send![layer, setFilters: filters];
+                    }
+                }
+                let alpha = (blur.blur_radius.0 / peak.max(1.0)).clamp(0.0, 1.0) as f64;
+                let _: () = msg_send![
+                    view,
+                    setAlphaValue: if blur.native_material != 0 { 1.0f64 } else { alpha }
+                ];
+                let radius = (blur.corner_radii.top_left.0 / scale) as f64;
+                if blur.native_material & 0xff == gpui::NativeMaterial::Glass as u32
+                    && !glass_class.is_null()
+                {
+                    let _: () = msg_send![view, setCornerRadius: radius];
+                }
+                let _: () = msg_send![layer, setCornerRadius: radius];
+                let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+                let _: () = msg_send![
+                    parent,
+                    addSubview: view,
+                    positioned: NSWindowOrderingMode::Below,
+                    relativeTo: plane_view
+                ];
+            }
+            while plane.overlay_backdrops.len() > overlay.backdrop_blurs.len() {
+                let view = plane.overlay_backdrops.pop().unwrap().0.as_ptr();
+                let _: () = msg_send![view, removeFromSuperview];
+            }
+        }
         active && !was_active
     };
+    // Keep the Metal blur too: overlapping GPUI popovers still need to
+    // blur earlier overlay content, while native effects supply the page.
+    // Native materials supply their own background. Blurring the base
+    // texture again in the overlay would cover the system effect.
+    overlay
+        .backdrop_blurs
+        .retain(|blur| blur.native_material == 0);
     state.renderer.draw(&base);
     let plane = state.fast_composition.scene_overlay.as_mut().unwrap();
     if visible {
         plane.renderer.draw(&overlay);
+    } else {
+        plane.renderer.trim_idle_resources();
     }
     let plane_view = plane.view.as_ptr();
     let window = state.native_window;

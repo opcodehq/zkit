@@ -41,6 +41,8 @@ pub struct WebPlatform {
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
     wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
+    prepared_surface:
+        Rc<RefCell<Option<(web_sys::HtmlCanvasElement, gpui_wgpu::wgpu::Surface<'static>)>>>,
     backend: gpui_wgpu::WebBackendPreference,
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
@@ -107,6 +109,7 @@ impl WebPlatform {
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             wgpu_context: Rc::new(RefCell::new(None)),
+            prepared_surface: Rc::new(RefCell::new(None)),
             backend,
             cursor_visible,
             last_cursor_css,
@@ -130,6 +133,7 @@ impl Platform for WebPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         let wgpu_context = self.wgpu_context.clone();
+        let prepared_surface = self.prepared_surface.clone();
         let browser_window = self.browser_window.clone();
         let backend = self.backend;
         wasm_bindgen_futures::spawn_local(async move {
@@ -146,6 +150,7 @@ impl Platform for WebPlatform {
                 Ok(prepared) => {
                     log::info!("WebGPU context initialized successfully");
                     *wgpu_context.borrow_mut() = Some(prepared.context);
+                    *prepared_surface.borrow_mut() = Some((canvas, prepared.surface));
                     on_finish_launching();
                 }
                 Err(err) => {
@@ -231,7 +236,14 @@ impl Platform for WebPlatform {
             anyhow::anyhow!("WebGPU context not initialized. Was Platform::run() called?")
         })?;
 
-        let window = WebWindow::new(handle, params, context, self.browser_window.clone())?;
+        let prepared_surface = self.prepared_surface.borrow_mut().take();
+        let window = WebWindow::new(
+            handle,
+            params,
+            context,
+            prepared_surface,
+            self.browser_window.clone(),
+        )?;
         *self.active_window.borrow_mut() = Some(handle);
         Ok(Box::new(window))
     }

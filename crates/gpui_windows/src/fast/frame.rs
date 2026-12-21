@@ -80,6 +80,21 @@ impl<'a> PathTargets<'a> {
     }
 }
 
+/// Returns whether `scene` or any nested rounded-clip child scene contains
+/// backdrop blurs.
+pub(crate) fn scene_has_backdrop_blurs(scene: &Scene) -> bool {
+    if !scene.backdrop_blurs.is_empty() {
+        return true;
+    }
+    scene.layers.frames.iter().any(|frame| {
+        frame.tile_size == 0
+            && frame
+                .content
+                .scene()
+                .is_some_and(scene_has_backdrop_blurs)
+    })
+}
+
 /// Draws `scene`'s batches in place of `DirectXRenderer::render`'s loop, once
 /// the scene's instances are uploaded. Returns `false`, having drawn nothing,
 /// when a graphics debugger is capturing and upstream's labeled loop should
@@ -94,7 +109,7 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
     if capturing && scene.layers.frames.is_empty() {
         return Ok(false);
     }
-    if scene.backdrop_blurs.is_empty() {
+    if !scene_has_backdrop_blurs(scene) {
         let resources = renderer.resources.as_ref().context("resources missing")?;
         let target = Target {
             device: &devices.device,
@@ -112,6 +127,25 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
         return Ok(true);
     }
 
+    draw_scene_with_blurs(renderer, scene, None)?;
+    let devices = renderer.devices.as_ref().context("devices missing")?;
+    let resources = renderer.resources.as_ref().context("resources missing")?;
+    let target = Target {
+        device: &devices.device,
+        device_context: &devices.device_context,
+        atlas: &renderer.atlas,
+        globals: &renderer.globals,
+        paths: Some(PathTargets::of(resources)),
+    };
+    crate::fast::rounded_clip::bind(&target, &mut renderer.fast_frame.rounded_masks, None)?;
+    Ok(true)
+}
+
+pub(crate) fn draw_scene_with_blurs(
+    renderer: &mut DirectXRenderer,
+    scene: &Scene,
+    mask: Option<&ID3D11ShaderResourceView>,
+) -> Result<()> {
     let mut blurs = scene.backdrop_blurs.iter().peekable();
     renderer.fast_frame.state.forget();
     let mut restore_upload = false;
@@ -126,6 +160,23 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
             if blurred {
                 renderer.fast_frame.state.forget();
             }
+        }
+        if let PrimitiveBatch::PolychromeSprites {
+            texture_id,
+            ref range,
+        } = batch
+            && let Some(group) = crate::fast::rounded_clip::group(scene, texture_id)
+        {
+            for index in range.clone() {
+                crate::fast::rounded_clip::draw_group_with_blurs(
+                    renderer,
+                    group,
+                    &scene.polychrome_sprites[index],
+                    mask,
+                )?;
+            }
+            restore_upload = true;
+            continue;
         }
         let devices = renderer.devices.as_ref().context("devices missing")?;
         let resources = renderer.resources.as_ref().context("resources missing")?;
@@ -142,24 +193,14 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
             &mut renderer.fast_frame,
             scene,
             batch,
-            None,
+            mask,
             &mut restore_upload,
         )?;
     }
     for blur in blurs {
         renderer.draw_backdrop_blur(blur)?;
     }
-    let devices = renderer.devices.as_ref().context("devices missing")?;
-    let resources = renderer.resources.as_ref().context("resources missing")?;
-    let target = Target {
-        device: &devices.device,
-        device_context: &devices.device_context,
-        atlas: &renderer.atlas,
-        globals: &renderer.globals,
-        paths: Some(PathTargets::of(resources)),
-    };
-    crate::fast::rounded_clip::bind(&target, &mut renderer.fast_frame.rounded_masks, None)?;
-    Ok(true)
+    Ok(())
 }
 
 /// Uploads `scene`'s instances to the pipelines' buffers, as

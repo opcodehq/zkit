@@ -709,15 +709,25 @@ pub(crate) struct PathTargets<'a> {
 struct DrawStep<'a> {
     scene: &'a Scene,
     upload: &'a SceneUpload,
-    batch: PrimitiveBatch,
     clip: Option<usize>,
-    path: Option<&'a PathBatch>,
-    path_group: Option<Range<u32>>,
+    kind: DrawStepKind<'a>,
+}
+
+enum DrawStepKind<'a> {
+    Batch {
+        batch: PrimitiveBatch,
+        path: Option<&'a PathBatch>,
+        path_group: Option<Range<u32>>,
+    },
+    BackdropBlur {
+        blur: &'a gpui::BackdropBlur,
+        slot: usize,
+    },
 }
 
 impl DrawStep<'_> {
-    fn path_key(&self) -> (usize, Option<Range<u32>>) {
-        (self.scene as *const Scene as usize, self.path_group.clone())
+    fn path_key(&self, path_group: &Option<Range<u32>>) -> (usize, Option<Range<u32>>) {
+        (self.scene as *const Scene as usize, path_group.clone())
     }
 }
 
@@ -731,10 +741,27 @@ fn collect_steps<'a>(
     binding: Option<usize>,
     steps: &mut Vec<DrawStep<'a>>,
     clip_sets: &mut Vec<Vec<crate::fast::rounded_clip::Clip>>,
+    next_blur_slot: &mut usize,
 ) {
     let mut path_index = 0;
     let mut path_group = None;
+    let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
     for batch in scene.batches() {
+        let batch_order = batch.first_order(scene);
+        while pending_blurs
+            .peek()
+            .is_some_and(|blur| blur.order <= batch_order)
+        {
+            let blur = pending_blurs.next().unwrap();
+            let slot = *next_blur_slot;
+            *next_blur_slot += 1;
+            steps.push(DrawStep {
+                scene,
+                upload,
+                clip: binding,
+                kind: DrawStepKind::BackdropBlur { blur, slot },
+            });
+        }
         if let PrimitiveBatch::PolychromeSprites {
             texture_id,
             ref range,
@@ -768,6 +795,7 @@ fn collect_steps<'a>(
                     Some(child_binding),
                     steps,
                     clip_sets,
+                    next_blur_slot,
                 );
                 clips.pop();
             }
@@ -786,10 +814,22 @@ fn collect_steps<'a>(
         steps.push(DrawStep {
             scene,
             upload,
-            batch,
             clip: binding,
-            path,
-            path_group: path_group.clone(),
+            kind: DrawStepKind::Batch {
+                batch,
+                path,
+                path_group: path_group.clone(),
+            },
+        });
+    }
+    for blur in pending_blurs {
+        let slot = *next_blur_slot;
+        *next_blur_slot += 1;
+        steps.push(DrawStep {
+            scene,
+            upload,
+            clip: binding,
+            kind: DrawStepKind::BackdropBlur { blur, slot },
         });
     }
 }
@@ -819,6 +859,7 @@ pub(crate) fn draw_scene(
 
     let mut steps = Vec::new();
     let mut clip_sets = Vec::new();
+    let mut next_blur_slot = 0;
     collect_steps(
         draw.scene,
         draw.upload,
@@ -828,6 +869,7 @@ pub(crate) fn draw_scene(
         None,
         &mut steps,
         &mut clip_sets,
+        &mut next_blur_slot,
     );
     let clip_data = (!clip_sets.is_empty()).then(|| {
         target.bind_group_layouts.fast_rounded_clip.clip_sets(
@@ -841,53 +883,59 @@ pub(crate) fn draw_scene(
         .map(|data| &data.0)
         .unwrap_or(&target.bind_group_layouts.fast_rounded_clip.unmasked);
     let clip_alignment = clip_data.as_ref().map_or(0, |data| data.1);
-    let first_path = steps.iter().find(|step| step.path.is_some());
-    let mut rasterized_group = first_path.and_then(|step| {
+    let first_path = steps.iter().find_map(|step| match &step.kind {
+        DrawStepKind::Batch {
+            path: Some(_),
+            path_group,
+            ..
+        } => Some((step.path_key(path_group), path_group.clone())),
+        _ => None,
+    });
+    let mut rasterized_group = first_path.and_then(|(path_key, path_group)| {
         rasterize_group(
             target,
             encoder,
             draw.path_targets,
             draw.paths,
-            step.path_group.clone(),
+            path_group,
         )
-        .then_some(step.path_key())
+        .then_some(path_key)
     });
     let mut pass = begin_main_pass(encoder, draw.view, draw.label, draw.clear);
     let mut bound = PassState::default();
-    let mut pending_blurs = draw.scene.backdrop_blurs.iter().enumerate().peekable();
     for step in steps {
-        if std::ptr::eq(step.scene, draw.scene)
-            && let Some(backdrop) = backdrop.as_mut()
-        {
-            while pending_blurs
-                .peek()
-                .is_some_and(|(_, blur)| blur.order <= step.batch.first_order(draw.scene))
-            {
-                let (blur_index, blur) = pending_blurs.next().unwrap();
-                if blur_index >= crate::wgpu_renderer::BACKDROP_MAX_BLURS {
-                    continue;
-                }
-                drop(pass);
-                let blurred = WgpuRendererCore::process_backdrop_blur_target(
-                    target, backdrop, encoder, blur, blur_index,
-                );
-                pass = begin_main_pass(encoder, draw.view, "main_pass_continued", None);
-                if blurred {
-                    WgpuRendererCore::draw_backdrop_composite_target(
-                        target, backdrop, blur_index, &mut pass,
+        let (batch, step_path, step_path_group) = match step.kind {
+            DrawStepKind::BackdropBlur { blur, slot } => {
+                if let Some(backdrop) = backdrop.as_mut()
+                    && slot < crate::wgpu_renderer::BACKDROP_MAX_BLURS
+                {
+                    drop(pass);
+                    let blurred = WgpuRendererCore::process_backdrop_blur_target(
+                        target, backdrop, encoder, blur, slot,
                     );
+                    pass = begin_main_pass(encoder, draw.view, "main_pass_continued", None);
+                    if blurred {
+                        WgpuRendererCore::draw_backdrop_composite_target(
+                            target, backdrop, slot, &mut pass,
+                        );
+                    }
+                    bound = PassState::default();
                 }
-                bound = PassState::default();
+                continue;
             }
-        }
-        let path_key = step.path_key();
-        let upload = step.upload;
+            DrawStepKind::Batch {
+                batch,
+                path,
+                path_group,
+            } => (batch, path, path_group),
+        };
         let scene = step.scene;
+        let path_key = (scene as *const Scene as usize, step_path_group.clone());
+        let upload = step.upload;
         let clip_offset = step
             .clip
             .map_or(0, |index| (index as u32 + 1) * clip_alignment);
         pass.set_bind_group(3, clip_binding, &[clip_offset]);
-        let batch = step.batch;
         match batch {
             PrimitiveBatch::Quads(range) => draw_batch(
                 &mut pass,
@@ -911,7 +959,7 @@ pub(crate) fn draw_scene(
                 if range.is_empty() {
                     continue;
                 }
-                let Some(batch) = step.path else {
+                let Some(batch) = step_path else {
                     continue;
                 };
                 if rasterized_group != Some(path_key.clone()) {
@@ -921,7 +969,7 @@ pub(crate) fn draw_scene(
                         encoder,
                         draw.path_targets,
                         draw.paths,
-                        step.path_group.clone(),
+                        step_path_group.clone(),
                     )
                     .then_some(path_key);
                     pass = begin_main_pass(encoder, draw.view, "main_pass_continued", None);
@@ -1027,23 +1075,6 @@ pub(crate) fn draw_scene(
             // Surfaces are macOS-only for video playback and are not
             // implemented by the WGPU renderer.
             PrimitiveBatch::Surfaces(_surfaces) => {}
-        }
-    }
-    if let Some(backdrop) = backdrop.as_mut() {
-        for (blur_index, blur) in pending_blurs {
-            if blur_index >= crate::wgpu_renderer::BACKDROP_MAX_BLURS {
-                continue;
-            }
-            drop(pass);
-            let blurred = WgpuRendererCore::process_backdrop_blur_target(
-                target, backdrop, encoder, blur, blur_index,
-            );
-            pass = begin_main_pass(encoder, draw.view, "main_pass_continued", None);
-            if blurred {
-                WgpuRendererCore::draw_backdrop_composite_target(
-                    target, backdrop, blur_index, &mut pass,
-                );
-            }
         }
     }
     drop(pass);

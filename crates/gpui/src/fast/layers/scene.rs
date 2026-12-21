@@ -386,7 +386,7 @@ fn translate_fade(fade: &mut crate::EdgeFadeParams, delta: Point<ScaledPixels>) 
     if fade.band_right > 0.0 {
         fade.right_x += delta.x.0;
     }
-    if fade.clip_radius > 0.0 {
+    if fade.clip_right > fade.clip_left {
         fade.clip_left += delta.x.0;
         fade.clip_right += delta.x.0;
         fade.clip_top += delta.y.0;

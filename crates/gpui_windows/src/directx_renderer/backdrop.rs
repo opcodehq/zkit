@@ -388,7 +388,10 @@ impl DirectXRenderer {
         })();
         unsafe {
             context.PSSetShaderResources(0, Some(&[None]));
-            context.VSSetConstantBuffers(1, Some(&[None]));
+            context.VSSetConstantBuffers(
+                1,
+                Some(slice::from_ref(&self.globals.batch_params_buffer)),
+            );
             context.PSSetConstantBuffers(1, Some(&[None]));
             context.PSSetSamplers(0, Some(&[None]));
             context.VSSetShader(None, None);

@@ -302,6 +302,8 @@ pub(crate) fn follow_paint(window: &mut Window, from: &Range<PaintIndex>, to: &P
         let (c, d) = (&from.start, &from.end);
         a.fast.window_control_hitboxes >= c.fast.window_control_hitboxes
             && b.fast.window_control_hitboxes <= d.fast.window_control_hitboxes
+            && a.fast.presentation_callbacks >= c.fast.presentation_callbacks
+            && b.fast.presentation_callbacks <= d.fast.presentation_callbacks
             && a.mouse_listeners_index >= c.mouse_listeners_index
             && b.mouse_listeners_index <= d.mouse_listeners_index
             && a.input_handlers_index >= c.input_handlers_index

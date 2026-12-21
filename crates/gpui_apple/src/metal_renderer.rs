@@ -1198,6 +1198,10 @@ impl MetalRenderer {
         Ok(true)
     }
 
+    pub fn trim_idle_resources(&mut self) {
+        self.release_backdrop_resources();
+    }
+
     fn release_backdrop_resources(&mut self) {
         self.backdrop_scratch = None;
         for (_, kernel) in self.backdrop_kernels.drain(..) {
@@ -2273,6 +2277,12 @@ impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.renderer.sprite_atlas().clone()
+    }
+}
+
+impl Drop for MetalRenderer {
+    fn drop(&mut self) {
+        self.release_backdrop_resources();
     }
 }
 

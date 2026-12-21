@@ -270,3 +270,67 @@ pub(crate) fn draw_group(
     frame.state.forget();
     result
 }
+
+pub(crate) fn draw_group_with_blurs(
+    renderer: &mut crate::DirectXRenderer,
+    group: &LayerFrame,
+    sprite: &gpui::PolychromeSprite,
+    parent_mask: Option<&ID3D11ShaderResourceView>,
+) -> Result<()> {
+    let child = group.content.scene().context("rounded clip content")?;
+    let radii = child
+        .layers
+        .frames
+        .iter()
+        .find(|frame| frame.key.0 == u32::MAX)
+        .context("rounded clip geometry")?
+        .background;
+    let device = renderer
+        .devices
+        .as_ref()
+        .context("devices missing")?
+        .device
+        .clone();
+    renderer.fast_frame.rounded_masks.for_device(&device);
+    let b = sprite.bounds;
+    let r = sprite.corner_radii;
+    renderer.fast_frame.rounded_masks.clips.push(Clip {
+        bounds: [b.origin.x.0, b.origin.y.0, b.right().0, b.bottom().0],
+        horizontal: [
+            r.top_left.0,
+            r.top_right.0,
+            r.bottom_right.0,
+            r.bottom_left.0,
+        ],
+        vertical: [radii.r, radii.g, radii.b, radii.a],
+    });
+    let result = (|| {
+        let view = renderer.fast_frame.rounded_masks.clip_view(&device)?;
+        {
+            let devices = renderer.devices.as_ref().context("devices missing")?;
+            let resources = renderer.resources.as_ref().context("resources missing")?;
+            let content_target = Target {
+                device: &devices.device,
+                device_context: &devices.device_context,
+                atlas: &renderer.atlas,
+                globals: &renderer.globals,
+                paths: Some(PathTargets::of(resources)),
+            };
+            upload(&content_target, &mut renderer.pipelines, child)?;
+        }
+        crate::fast::frame::draw_scene_with_blurs(renderer, child, view.as_ref())
+    })();
+    renderer.fast_frame.rounded_masks.clips.pop();
+    let devices = renderer.devices.as_ref().context("devices missing")?;
+    let resources = renderer.resources.as_ref().context("resources missing")?;
+    let target = Target {
+        device: &devices.device,
+        device_context: &devices.device_context,
+        atlas: &renderer.atlas,
+        globals: &renderer.globals,
+        paths: Some(PathTargets::of(resources)),
+    };
+    bind(&target, &mut renderer.fast_frame.rounded_masks, parent_mask)?;
+    renderer.fast_frame.state.forget();
+    result
+}

@@ -1167,7 +1167,7 @@ impl StateInner {
         let mut natural = earlier.height;
         for (ix, item) in measured.iter().enumerate() {
             if measured_start + ix >= start {
-                natural += item.size().unwrap().height;
+                natural += item.size().or_else(|| item.size_hint()).unwrap_or_default().height;
             }
         }
         natural -= *applied;

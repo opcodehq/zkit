@@ -468,7 +468,7 @@ impl DirectXRenderer {
             overlay.replay(split..scene.len(), scene);
             overlay.finish();
             self.render(&base, background_appearance)?;
-            if !overlay.backdrop_blurs.is_empty() {
+            if crate::fast::frame::scene_has_backdrop_blurs(&overlay) {
                 self.backdrop_source = self
                     .resources
                     .as_ref()
@@ -506,6 +506,7 @@ impl DirectXRenderer {
     ) -> Result<()> {
         resources.render_target.take();
         resources.render_target_view.take();
+        resources.backdrop = None;
         unsafe {
             resources
                 .swap_chain
@@ -551,7 +552,7 @@ impl DirectXRenderer {
             _ => [0.0f32; 4],
         })?;
         self.upload_scene_buffers(scene)?;
-        if scene.backdrop_blurs.is_empty()
+        if !crate::fast::frame::scene_has_backdrop_blurs(scene)
             && let Some(resources) = self.resources.as_mut()
             && let Some(backdrop) = resources.backdrop.as_mut()
             && backdrop.expire()

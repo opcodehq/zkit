@@ -413,6 +413,9 @@ impl PaintIndex {
                     + to.fast.window_control_hitboxes,
                 a11y_actions: self.fast.a11y_actions - from.fast.a11y_actions
                     + to.fast.a11y_actions,
+                presentation_callbacks: self.fast.presentation_callbacks
+                    - from.fast.presentation_callbacks
+                    + to.fast.presentation_callbacks,
             },
             mouse_listeners_index: self.mouse_listeners_index - from.mouse_listeners_index
                 + to.mouse_listeners_index,
@@ -1205,6 +1208,7 @@ impl Window {
 pub(crate) struct FastPaintIndex {
     pub(crate) window_control_hitboxes: usize,
     pub(crate) a11y_actions: usize,
+    pub(crate) presentation_callbacks: usize,
 }
 
 impl FastPaintIndex {
@@ -1213,19 +1217,26 @@ impl FastPaintIndex {
         FastPaintIndex {
             window_control_hitboxes: window.next_frame.window_control_hitboxes.len(),
             a11y_actions: crate::fast::a11y::actions_index(window),
+            presentation_callbacks: window.next_frame.presentation_callbacks.len(),
         }
     }
 }
 
 /// Copies what last frame's paint of `range` added that upstream's
 /// [`Window::reuse_paint`] leaves out: a subtree drawn again from last frame
-/// would otherwise lose the window controls it painted and the listeners
-/// for accessibility actions it registered.
+/// would otherwise lose the window controls it painted, the listeners
+/// for accessibility actions it registered, and any presentation callbacks.
 #[inline(always)]
 pub(crate) fn reuse_paint_records(window: &mut Window, range: &Range<PaintIndex>) {
     window.next_frame.window_control_hitboxes.extend(
         window.rendered_frame.window_control_hitboxes
             [range.start.fast.window_control_hitboxes..range.end.fast.window_control_hitboxes]
+            .iter()
+            .cloned(),
+    );
+    window.next_frame.presentation_callbacks.extend(
+        window.rendered_frame.presentation_callbacks
+            [range.start.fast.presentation_callbacks..range.end.fast.presentation_callbacks]
             .iter()
             .cloned(),
     );

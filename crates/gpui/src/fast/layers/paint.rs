@@ -582,7 +582,7 @@ fn apply_fade(primitive: &mut Primitive, fade: EdgeFadeParams) {
             target.right_x = fade.right_x;
             target.band_right = fade.band_right;
         }
-        if target.clip_radius <= 0.0 && fade.clip_radius > 0.0 {
+        if target.clip_right <= target.clip_left && fade.clip_right > fade.clip_left {
             target.clip_left = fade.clip_left;
             target.clip_top = fade.clip_top;
             target.clip_right = fade.clip_right;
@@ -824,10 +824,12 @@ fn repaint(
         size: region.size,
     };
     let (content, overlay) = crate::fast::layers::overlay::lift(content);
-    let has_paths = content
-        .paint_operations
-        .iter()
-        .any(|operation| matches!(operation, PaintOperation::Primitive(Primitive::Path(_))));
+    let has_paths = content.paint_operations.iter().any(|operation| {
+        matches!(
+            operation,
+            PaintOperation::Primitive(Primitive::Path(_)) | PaintOperation::BackdropBlur(_)
+        )
+    });
     let mut visible = painting.viewport.scale(scale_factor);
     visible.origin += to_content;
     let mut rendered_work = 0;
