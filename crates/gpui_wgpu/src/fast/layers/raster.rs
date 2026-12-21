@@ -92,5 +92,6 @@ pub(crate) fn rasterize(
             },
             graph,
         },
+        None,
     );
 }

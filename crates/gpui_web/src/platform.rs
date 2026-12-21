@@ -41,6 +41,7 @@ pub struct WebPlatform {
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
     wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
+    backend: gpui_wgpu::WebBackendPreference,
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
@@ -65,7 +66,7 @@ impl WebPlatform {
 
     pub fn new_with_backend(
         allow_multi_threading: bool,
-        _backend: gpui_wgpu::WebBackendPreference,
+        backend: gpui_wgpu::WebBackendPreference,
     ) -> Self {
         let browser_window =
             web_sys::window().expect("must be running in a browser window context");
@@ -106,6 +107,7 @@ impl WebPlatform {
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             wgpu_context: Rc::new(RefCell::new(None)),
+            backend,
             cursor_visible,
             last_cursor_css,
             _cursor_restore_listeners: cursor_restore_listeners,
@@ -129,6 +131,7 @@ impl Platform for WebPlatform {
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         let wgpu_context = self.wgpu_context.clone();
         let browser_window = self.browser_window.clone();
+        let backend = self.backend;
         wasm_bindgen_futures::spawn_local(async move {
             let canvas = browser_window
                 .document()
@@ -139,7 +142,7 @@ impl Platform for WebPlatform {
                 on_finish_launching();
                 return;
             };
-            match WgpuContext::new_web(&canvas, gpui_wgpu::WebBackendPreference::Auto).await {
+            match WgpuContext::new_web(&canvas, backend).await {
                 Ok(prepared) => {
                     log::info!("WebGPU context initialized successfully");
                     *wgpu_context.borrow_mut() = Some(prepared.context);

@@ -62,6 +62,8 @@ const NIL: Id = ptr::null_mut();
 
 /// The `GPUIOverlayView` class, registered by [`build_overlay_view_class`].
 static OVERLAY_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
+static SCENE_OVERLAY_VIEW_CLASS: AtomicPtr<AnyClass> = AtomicPtr::new(ptr::null_mut());
+const SCENE_OVERLAY_CAPTURE_IVAR: &CStr = c"sceneOverlayCaptureInput";
 
 /// A window's composition state: which surface the window's own view draws,
 /// and the views and renderers of its other GPUI surfaces.
@@ -71,6 +73,8 @@ pub(crate) struct MacComposition {
     base_surface: Option<CompositionSurfaceId>,
     /// Every GPUI surface but the base one.
     gpui_surfaces: FxHashMap<CompositionSurfaceId, MacGpuiSurface>,
+    /// Legacy two-plane scene overlay used by `enable_scene_overlay` / `draw_layered`.
+    scene_overlay: Option<MacSceneOverlay>,
     /// What the window's renderer was created with, for the surfaces'.
     renderer_context: renderer::Context,
     /// Native identities, parents and sibling order, independent of geometry.
@@ -89,6 +93,7 @@ impl MacComposition {
         Self {
             base_surface: None,
             gpui_surfaces: FxHashMap::default(),
+            scene_overlay: None,
             renderer_context,
             view_order: Vec::new(),
             native_views: Rc::new(Vec::new()),
@@ -108,6 +113,13 @@ impl MacComposition {
 enum InputLayer {
     Gpui(Rc<RefCell<Vec<gpui::Hitbox>>>),
     Native(usize),
+}
+
+struct MacSceneOverlay {
+    view: NonNull<AnyObject>,
+    renderer: renderer::Renderer,
+    size: Option<(Size<gpui::Pixels>, f32)>,
+    capture_input: Rc<Cell<bool>>,
 }
 
 /// A GPUI surface above the base one: an overlay view and its renderer.
@@ -154,6 +166,181 @@ pub(crate) unsafe fn build_overlay_view_class() {
         AnyClass::get(c"GPUIOverlayView").map_or(ptr::null(), |class| class)
     };
     OVERLAY_VIEW_CLASS.store(class.cast_mut(), Ordering::Release);
+
+    let scene_class = if let Some(mut decl) =
+        ClassBuilder::new(c"GPUISceneOverlayView", class!(NSView))
+    {
+        decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
+        decl.add_ivar::<*mut c_void>(SCENE_OVERLAY_CAPTURE_IVAR);
+        unsafe {
+            decl.add_method(
+                sel!(dealloc),
+                dealloc_scene_overlay_view as extern "C" fn(_, Sel),
+            );
+            decl.add_method(
+                sel!(hitTest:),
+                scene_overlay_hit_test as extern "C" fn(_, Sel, NSPoint) -> Id,
+            );
+            for selector in [
+                sel!(mouseDown:),
+                sel!(mouseUp:),
+                sel!(rightMouseDown:),
+                sel!(rightMouseUp:),
+                sel!(otherMouseDown:),
+                sel!(otherMouseUp:),
+                sel!(mouseMoved:),
+                sel!(mouseExited:),
+                sel!(mouseDragged:),
+                sel!(rightMouseDragged:),
+                sel!(otherMouseDragged:),
+                sel!(scrollWheel:),
+                sel!(magnifyWithEvent:),
+                sel!(swipeWithEvent:),
+                sel!(pressureChangeWithEvent:),
+            ] {
+                decl.add_method(selector, handle_overlay_event as extern "C" fn(_, Sel, Id));
+            }
+        }
+        decl.register()
+    } else {
+        AnyClass::get(c"GPUISceneOverlayView").map_or(ptr::null(), |class| class)
+    };
+    SCENE_OVERLAY_VIEW_CLASS.store(scene_class.cast_mut(), Ordering::Release);
+}
+
+extern "C" fn dealloc_scene_overlay_view(this: &AnyObject, _: Sel) {
+    unsafe {
+        let capture = *ivar(this, SCENE_OVERLAY_CAPTURE_IVAR).load::<*mut c_void>(this);
+        if !capture.is_null() {
+            drop(Rc::from_raw(capture as *const Cell<bool>));
+        }
+        drop_window_state(this);
+        let _: () = msg_send![super(this, class!(NSView)), dealloc];
+    }
+}
+
+extern "C" fn scene_overlay_hit_test(this: &AnyObject, _: Sel, _point: NSPoint) -> Id {
+    let capture = unsafe {
+        let raw = *ivar(this, SCENE_OVERLAY_CAPTURE_IVAR).load::<*mut c_void>(this);
+        if raw.is_null() {
+            false
+        } else {
+            (&*(raw as *const Cell<bool>)).get()
+        }
+    };
+    if capture {
+        this as *const AnyObject as Id
+    } else {
+        NIL
+    }
+}
+
+pub(crate) fn enable_scene_overlay(window_state: &Rc<Mutex<MacWindowState>>) -> Result<()> {
+    let mut state = window_state.lock();
+    if state.fast_composition.scene_overlay.is_some() {
+        return Ok(());
+    }
+    let mut renderer = renderer::new_overlay_renderer(
+        state.fast_composition.renderer_context.clone(),
+        &state.renderer,
+    )?;
+    let capture_input = Rc::new(Cell::new(false));
+    let parent = state.native_view.as_ptr();
+    let class = SCENE_OVERLAY_VIEW_CLASS
+        .load(Ordering::Acquire)
+        .cast_const();
+    anyhow::ensure!(!class.is_null(), "GPUISceneOverlayView is not registered");
+    let size = state.content_size();
+    let scale = state.scale_factor();
+    renderer.update_drawable_size(size.to_device_pixels(scale));
+    set_contents_scale(&renderer, scale);
+    let view: Id = unsafe {
+        let view: Id = msg_send![class, alloc];
+        let bounds: NSRect = msg_send![parent, bounds];
+        let view: Id = msg_send![view, initWithFrame: bounds];
+        let object = view.as_ref().context("Could not create the GPUI overlay view")?;
+        ivar(object, WINDOW_STATE_IVAR)
+            .load_ptr::<*mut c_void>(object)
+            .write(Rc::into_raw(window_state.clone()).cast_mut().cast());
+        ivar(object, SCENE_OVERLAY_CAPTURE_IVAR)
+            .load_ptr::<*mut c_void>(object)
+            .write(Rc::into_raw(capture_input.clone()).cast_mut().cast());
+        let _: () = msg_send![
+            view,
+            setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable
+        ];
+        let _: () = msg_send![view, setWantsLayer: Bool::YES];
+        let _: () = msg_send![view, setLayer: renderer.layer_ptr().cast::<AnyObject>()];
+        let _: () = msg_send![
+            view,
+            setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawPolicy::DuringViewResize
+        ];
+        let _: () = msg_send![view, setHidden: Bool::YES];
+        let view: Id = msg_send![view, autorelease];
+        let _: () = msg_send![parent, addSubview: view];
+        view
+    };
+    state.fast_composition.scene_overlay = Some(MacSceneOverlay {
+        view: NonNull::new(view).context("GPUI scene overlay view is null")?,
+        renderer,
+        size: Some((size, scale)),
+        capture_input,
+    });
+    set_presents_with_transaction(&mut state, true);
+    Ok(())
+}
+
+pub(crate) fn draw_layered(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    scene: &Scene,
+    overlay_start: usize,
+    capture_input: bool,
+) {
+    let mut state = window_state.lock();
+    if state.fast_composition.scene_overlay.is_none() {
+        state.renderer.draw(scene);
+        return;
+    }
+    let split = overlay_start.min(scene.len());
+    let mut base = Scene::default();
+    base.replay(0..split, scene);
+    base.finish();
+    let mut overlay = Scene::default();
+    overlay.replay(split..scene.len(), scene);
+    overlay.finish();
+    let visible = !overlay.is_empty();
+    let active = capture_input && visible;
+    let size = state.content_size();
+    let scale = state.scale_factor();
+    let focus_chrome = {
+        let plane = state.fast_composition.scene_overlay.as_mut().unwrap();
+        let was_active = plane.capture_input.replace(active);
+        if plane.size != Some((size, scale)) {
+            plane.renderer.update_drawable_size(size.to_device_pixels(scale));
+            set_contents_scale(&plane.renderer, scale);
+            plane.size = Some((size, scale));
+        }
+        active && !was_active
+    };
+    state.renderer.draw(&base);
+    let plane = state.fast_composition.scene_overlay.as_mut().unwrap();
+    if visible {
+        plane.renderer.draw(&overlay);
+    }
+    let plane_view = plane.view.as_ptr();
+    let window = state.native_window;
+    let native_view = state.native_view.as_ptr();
+    unsafe {
+        let _: () = msg_send![plane_view, setHidden: Bool::new(!visible)];
+    }
+    drop(state);
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), flush];
+        if focus_chrome {
+            let _: Bool = msg_send![window, makeFirstResponder: native_view];
+        }
+    }
 }
 
 extern "C" fn overlay_hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> Id {
@@ -934,9 +1121,13 @@ unsafe fn create_gpui_surface(
 /// drawables in a Core Animation transaction, as they do while AppKit waits
 /// for the window to draw.
 pub(crate) fn set_presents_with_transaction(state: &mut MacWindowState, enabled: bool) {
+    let enabled = enabled || state.fast_composition.scene_overlay.is_some();
     state.renderer.set_presents_with_transaction(enabled);
     for surface in state.fast_composition.gpui_surfaces.values_mut() {
         surface.renderer.set_presents_with_transaction(enabled);
+    }
+    if let Some(plane) = state.fast_composition.scene_overlay.as_mut() {
+        plane.renderer.set_presents_with_transaction(enabled);
     }
 }
 
@@ -951,12 +1142,19 @@ pub(crate) fn scale_factor_changed(
         set_contents_scale(&surface.renderer, scale_factor);
         surface.renderer.update_drawable_size(drawable_size);
     }
+    if let Some(plane) = state.fast_composition.scene_overlay.as_mut() {
+        set_contents_scale(&plane.renderer, scale_factor);
+        plane.renderer.update_drawable_size(drawable_size);
+    }
 }
 
 /// Follows the window's new drawable size on every GPUI surface.
 pub(crate) fn drawable_size_changed(state: &mut MacWindowState, drawable_size: Size<DevicePixels>) {
     for surface in state.fast_composition.gpui_surfaces.values_mut() {
         surface.renderer.update_drawable_size(drawable_size);
+    }
+    if let Some(plane) = state.fast_composition.scene_overlay.as_mut() {
+        plane.renderer.update_drawable_size(drawable_size);
     }
 }
 

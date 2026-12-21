@@ -330,6 +330,7 @@ pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixel
         Primitive::Quad(quad) => {
             mv(&mut quad.bounds);
             mv(&mut quad.content_mask.bounds);
+            translate_fade(&mut quad.fade, delta);
         }
         Primitive::Path(path) => {
             mv(&mut path.bounds);
@@ -351,20 +352,54 @@ pub(crate) fn move_primitive(primitive: &mut Primitive, delta: Point<ScaledPixel
             mv(&mut sprite.bounds);
             mv(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
+            translate_fade(&mut sprite.fade, delta);
         }
         Primitive::SubpixelSprite(sprite) => {
             mv(&mut sprite.bounds);
             mv(&mut sprite.content_mask.bounds);
             translate_transformation(&mut sprite.transformation, delta);
+            translate_fade(&mut sprite.fade, delta);
         }
         Primitive::PolychromeSprite(sprite) => {
             mv(&mut sprite.bounds);
             mv(&mut sprite.content_mask.bounds);
+            translate_fade(&mut sprite.fade, delta);
+            translate_alpha_mask(&mut sprite.alpha_mask, delta);
         }
         Primitive::Surface(surface) => {
             mv(&mut surface.bounds);
             mv(&mut surface.content_mask.bounds);
         }
+    }
+}
+
+fn translate_fade(fade: &mut crate::EdgeFadeParams, delta: Point<ScaledPixels>) {
+    if fade.band_top > 0.0 {
+        fade.top_y += delta.y.0;
+    }
+    if fade.band_bottom > 0.0 {
+        fade.bottom_y += delta.y.0;
+    }
+    if fade.band_left > 0.0 {
+        fade.left_x += delta.x.0;
+    }
+    if fade.band_right > 0.0 {
+        fade.right_x += delta.x.0;
+    }
+    if fade.clip_radius > 0.0 {
+        fade.clip_left += delta.x.0;
+        fade.clip_right += delta.x.0;
+        fade.clip_top += delta.y.0;
+        fade.clip_bottom += delta.y.0;
+    }
+}
+
+fn translate_alpha_mask(mask: &mut crate::ImageAlphaMaskParams, delta: Point<ScaledPixels>) {
+    if mask.bounds.size.width.0 > 0.0 && mask.bounds.size.height.0 > 0.0 {
+        mask.bounds = translate_bounds(mask.bounds, delta);
+    }
+    if mask.bottom_feather > 0.0 {
+        mask.bottom_y += delta.y.0;
     }
 }
 

@@ -204,7 +204,16 @@ fn encode(
     mut encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     renderer.fast_layers.note_composited(scene);
+    let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
     for batch in scene.batches() {
+        while pending_blurs
+            .peek()
+            .is_some_and(|blur| blur.order <= batch.first_order(scene))
+        {
+            let blur = *pending_blurs.next().unwrap();
+            encoder =
+                renderer.apply_backdrop_blur(blur, texture, viewport, commands, encoder)?;
+        }
         bind(&encoder, clips, &renderer.device);
         match batch {
             PrimitiveBatch::Shadows(range) => {
@@ -285,6 +294,10 @@ fn encode(
             )?,
             PrimitiveBatch::SubpixelSprites { .. } => unreachable!("Metal uses grayscale glyphs"),
         }
+    }
+    for blur in pending_blurs {
+        encoder = renderer.apply_backdrop_blur(*blur, texture, viewport, commands, encoder)?;
+        bind(&encoder, clips, &renderer.device);
     }
     Ok(encoder)
 }

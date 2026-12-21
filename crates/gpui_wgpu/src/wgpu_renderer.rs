@@ -161,7 +161,7 @@ struct BackdropBlurUniform {
 }
 
 #[derive(Clone)]
-struct BackdropScratch {
+pub(crate) struct BackdropScratch {
     width: u32,
     height: u32,
     downsample: u32,
@@ -178,7 +178,7 @@ struct BackdropScratch {
 }
 
 const SCRATCH_RELEASE_AFTER_FRAMES: u32 = 30;
-const BACKDROP_MAX_BLURS: usize = 32;
+pub(crate) const BACKDROP_MAX_BLURS: usize = 32;
 
 /// One frame allocation of instance data, ready to bind.
 struct InstanceBinding {
@@ -240,9 +240,9 @@ pub(crate) struct WgpuResources {
     pub(crate) path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     pub(crate) path_msaa_view: Option<wgpu::TextureView>,
-    backdrop_blur_params_buffer: wgpu::Buffer,
-    backdrop_blur_sampler: wgpu::Sampler,
-    backdrop_scratch: Option<BackdropScratch>,
+    pub(crate) backdrop_blur_params_buffer: wgpu::Buffer,
+    pub(crate) backdrop_blur_sampler: wgpu::Sampler,
+    pub(crate) backdrop_scratch: Option<BackdropScratch>,
 }
 
 struct CachedTextureBindGroup {
@@ -276,7 +276,7 @@ pub(crate) struct WgpuRendererCore {
     adapter_info: wgpu::AdapterInfo,
     pub(crate) target_format: wgpu::TextureFormat,
     max_texture_size: u32,
-    backdrop_slot_stride: u64,
+    pub(crate) backdrop_slot_stride: u64,
     blur_free_frames: u32,
     pub(crate) fast_frame: crate::fast::frame::FrameState,
 }
@@ -859,7 +859,9 @@ impl WgpuRendererCore {
                                module: &wgpu::ShaderModule| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
             bind_group_layouts.extend(texture_layout.map(Some));
-            crate::fast::rounded_clip::pipeline_layouts(&mut bind_group_layouts, layouts);
+            if vs_entry != "vs_blur_pass" && vs_entry != "vs_backdrop_blur" {
+                crate::fast::rounded_clip::pipeline_layouts(&mut bind_group_layouts, layouts);
+            }
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&format!("{name}_layout")),
                 bind_group_layouts: &bind_group_layouts,
@@ -1679,13 +1681,18 @@ impl WgpuRendererCore {
             if self.blur_free_frames >= SCRATCH_RELEASE_AFTER_FRAMES {
                 self.resources.backdrop_scratch = None;
             }
-            if let Some(submission) =
-                crate::fast::frame::record_frame(self, scene, frame_view, clear_color)?
-            {
-                return Ok(submission);
-            }
         } else {
             self.blur_free_frames = 0;
+        }
+        if let Some(submission) = crate::fast::frame::record_frame(
+            self,
+            scene,
+            frame_view,
+            surface_texture,
+            surface_size,
+            clear_color,
+        )? {
+            return Ok(submission);
         }
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -1929,6 +1936,300 @@ impl WgpuRendererCore {
                     },
                 ],
             })
+    }
+
+    pub(crate) fn process_backdrop_blur_target(
+        target: &crate::fast::frame::FrameTarget<'_>,
+        backdrop: &mut crate::fast::frame::BackdropDraw<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+        blur: &BackdropBlur,
+        slot: usize,
+    ) -> bool {
+        let sigma = blur.blur_radius.0.max(1.0);
+        let padding = (sigma * 3.0).ceil() + 2.0;
+        let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+        let drawable_width = backdrop.surface_size.width.0 as i64;
+        let drawable_height = backdrop.surface_size.height.0 as i64;
+        let x0 = ((visible.origin.x.0 - padding).floor() as i64).max(0);
+        let y0 = ((visible.origin.y.0 - padding).floor() as i64).max(0);
+        let x1 = (((visible.origin.x.0 + visible.size.width.0) + padding).ceil() as i64)
+            .min(drawable_width);
+        let y1 = (((visible.origin.y.0 + visible.size.height.0) + padding).ceil() as i64)
+            .min(drawable_height);
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+
+        let downsample = ((sigma / 8.0) as u32).clamp(1, 4);
+        let scratch = Self::ensure_backdrop_scratch_slot(
+            target.device,
+            target.format,
+            backdrop.scratch,
+            (x1 - x0) as u32,
+            (y1 - y0) as u32,
+            downsample,
+            backdrop.surface_size,
+        );
+
+        let copy_x = (x0.min(drawable_width - scratch.width as i64)).max(0) as u32;
+        let copy_y = (y0.min(drawable_height - scratch.height as i64)).max(0) as u32;
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: backdrop.surface_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: copy_x,
+                    y: copy_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &scratch.snapshot,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: scratch.width,
+                height: scratch.height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let slot_base = backdrop.slot_stride * (slot as u64) * 3;
+        let h_offset = slot_base;
+        let v_offset = slot_base + backdrop.slot_stride;
+        let c_offset = slot_base + 2 * backdrop.slot_stride;
+        let sigma_texels = (sigma / downsample as f32).max(0.5);
+        let weights = crate::blur_kernel::gaussian_weights(sigma_texels);
+        let (horizontal_region, vertical_region) = crate::blur_kernel::blur_regions(
+            [
+                visible.origin.x.0,
+                visible.origin.y.0,
+                visible.size.width.0,
+                visible.size.height.0,
+            ],
+            [copy_x, copy_y, scratch.width, scratch.height],
+            [scratch.blur_width, scratch.blur_height],
+            sigma_texels,
+        );
+
+        target.queue.write_buffer(
+            backdrop.params_buffer,
+            h_offset,
+            bytemuck::bytes_of(&BlurPassUniform {
+                direction: [1.0, 0.0],
+                sigma: sigma_texels,
+                stride: downsample as f32,
+                source_texel_size: [1.0 / scratch.width as f32, 1.0 / scratch.height as f32],
+                _padding: [0.0; 2],
+                weights,
+            }),
+        );
+        target.queue.write_buffer(
+            backdrop.params_buffer,
+            v_offset,
+            bytemuck::bytes_of(&BlurPassUniform {
+                direction: [0.0, 1.0],
+                sigma: sigma_texels,
+                stride: 1.0,
+                source_texel_size: [
+                    1.0 / scratch.blur_width as f32,
+                    1.0 / scratch.blur_height as f32,
+                ],
+                _padding: [0.0; 2],
+                weights,
+            }),
+        );
+        target.queue.write_buffer(
+            backdrop.params_buffer,
+            c_offset,
+            bytemuck::bytes_of(&BackdropBlurUniform {
+                bounds: blur.bounds.into(),
+                corner_radii: [
+                    blur.corner_radii.top_left.0,
+                    blur.corner_radii.top_right.0,
+                    blur.corner_radii.bottom_right.0,
+                    blur.corner_radii.bottom_left.0,
+                ],
+                clip_bounds: blur.content_mask.bounds.into(),
+                source_rect: [
+                    copy_x as f32,
+                    copy_y as f32,
+                    scratch.width as f32,
+                    scratch.height as f32,
+                ],
+            }),
+        );
+
+        let h_group = Self::backdrop_bind_group(
+            target.device,
+            &target.bind_group_layouts.backdrop,
+            backdrop.params_buffer,
+            h_offset,
+            std::mem::size_of::<BlurPassUniform>() as u64,
+            &scratch.snapshot_view,
+            backdrop.sampler,
+        );
+        let v_group = Self::backdrop_bind_group(
+            target.device,
+            &target.bind_group_layouts.backdrop,
+            backdrop.params_buffer,
+            v_offset,
+            std::mem::size_of::<BlurPassUniform>() as u64,
+            &scratch.blur_a_view,
+            backdrop.sampler,
+        );
+
+        {
+            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("backdrop_blur_h_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scratch.blur_a_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            blur_pass.set_pipeline(&target.pipelines.backdrop_blur_pass);
+            blur_pass.set_bind_group(0, target.globals_bind_group, &[]);
+            blur_pass.set_bind_group(1, &h_group, &[]);
+            let [x, y, width, height] = horizontal_region;
+            if width > 0 && height > 0 {
+                blur_pass.set_scissor_rect(x, y, width, height);
+                blur_pass.draw(0..4, 0..1);
+            }
+        }
+        {
+            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("backdrop_blur_v_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scratch.blur_b_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            blur_pass.set_pipeline(&target.pipelines.backdrop_blur_pass);
+            blur_pass.set_bind_group(0, target.globals_bind_group, &[]);
+            blur_pass.set_bind_group(1, &v_group, &[]);
+            let [x, y, width, height] = vertical_region;
+            if width > 0 && height > 0 {
+                blur_pass.set_scissor_rect(x, y, width, height);
+                blur_pass.draw(0..4, 0..1);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn draw_backdrop_composite_target(
+        target: &crate::fast::frame::FrameTarget<'_>,
+        backdrop: &crate::fast::frame::BackdropDraw<'_>,
+        slot: usize,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let Some(scratch) = backdrop.scratch.as_ref() else {
+            return;
+        };
+        let c_offset = backdrop.slot_stride * (slot as u64) * 3 + 2 * backdrop.slot_stride;
+        let group = Self::backdrop_bind_group(
+            target.device,
+            &target.bind_group_layouts.backdrop,
+            backdrop.params_buffer,
+            c_offset,
+            std::mem::size_of::<BackdropBlurUniform>() as u64,
+            &scratch.blur_b_view,
+            backdrop.sampler,
+        );
+        pass.set_pipeline(&target.pipelines.backdrop_composite);
+        pass.set_bind_group(0, target.globals_bind_group, &[]);
+        pass.set_bind_group(1, &group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
+    fn ensure_backdrop_scratch_slot(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        slot: &mut Option<BackdropScratch>,
+        needed_width: u32,
+        needed_height: u32,
+        downsample: u32,
+        surface_size: Size<DevicePixels>,
+    ) -> BackdropScratch {
+        let drawable_width = surface_size.width.0 as u32;
+        let drawable_height = surface_size.height.0 as u32;
+        let reusable = slot.as_ref().is_some_and(|scratch| {
+            scratch.downsample == downsample
+                && scratch.width >= needed_width
+                && scratch.width <= drawable_width
+                && scratch.height >= needed_height
+                && scratch.height <= drawable_height
+        });
+        if !reusable {
+            const QUANTUM: u32 = 256;
+            let width = (needed_width.div_ceil(QUANTUM) * QUANTUM)
+                .min(drawable_width)
+                .max(1);
+            let height = (needed_height.div_ceil(QUANTUM) * QUANTUM)
+                .min(drawable_height)
+                .max(1);
+            let blur_width = width.div_ceil(downsample).max(1);
+            let blur_height = height.div_ceil(downsample).max(1);
+            let create_texture = |label: &str, width: u32, height: u32, usage| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+            };
+            let snapshot = create_texture(
+                "backdrop_snapshot",
+                width,
+                height,
+                wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let blur_usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            let blur_a = create_texture("backdrop_blur_a", blur_width, blur_height, blur_usage);
+            let blur_b = create_texture("backdrop_blur_b", blur_width, blur_height, blur_usage);
+            let snapshot_view = snapshot.create_view(&wgpu::TextureViewDescriptor::default());
+            let blur_a_view = blur_a.create_view(&wgpu::TextureViewDescriptor::default());
+            let blur_b_view = blur_b.create_view(&wgpu::TextureViewDescriptor::default());
+            *slot = Some(BackdropScratch {
+                width,
+                height,
+                downsample,
+                blur_width,
+                blur_height,
+                snapshot,
+                snapshot_view,
+                blur_a,
+                blur_a_view,
+                blur_b,
+                blur_b_view,
+            });
+        }
+        slot.clone().unwrap()
     }
 
     fn process_backdrop_blur(

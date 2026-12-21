@@ -51,6 +51,7 @@ pub struct WindowsWindowState {
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
     pub background_appearance: Cell<WindowBackgroundAppearance>,
+    pub overlay_capture_input: Cell<bool>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -170,6 +171,7 @@ impl WindowsWindowState {
             border_offset,
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
+            overlay_capture_input: Cell::new(false),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -1059,6 +1061,37 @@ impl PlatformWindow for WindowsWindow {
         crate::fast::frame_schedule::schedule_frame(self);
     }
 
+    fn draw_layered(&self, scene: &Scene, overlay_start: usize, capture_input: bool) {
+        let mut renderer = self.state.renderer.borrow_mut();
+        if !renderer.has_overlay() {
+            renderer
+                .draw(scene, self.state.background_appearance.get())
+                .log_err();
+            drop(renderer);
+            crate::fast::frame_schedule::schedule_frame(self);
+            return;
+        }
+        renderer
+            .draw_layered(scene, overlay_start, self.state.background_appearance.get())
+            .log_err();
+        drop(renderer);
+        let active = capture_input && overlay_start < scene.len();
+        if active && !self.state.overlay_capture_input.replace(active) {
+            reclaim_focus_from_native_child(self.0.hwnd);
+        } else if !active {
+            self.state.overlay_capture_input.set(false);
+        }
+        crate::fast::frame_schedule::schedule_frame(self);
+    }
+
+    fn enable_scene_overlay(&self) -> anyhow::Result<()> {
+        self.state.renderer.borrow_mut().enable_overlay()
+    }
+
+    fn native_composition(&self) -> Option<NativeComposition> {
+        self.state.renderer.borrow().native_composition()
+    }
+
     fn draw_composed(&self, scene: ComposedScene<'_>) {
         crate::fast::composition::draw_composed(self, scene);
         crate::fast::frame_schedule::schedule_frame(self);
@@ -1771,5 +1804,17 @@ mod tests {
             state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
             1
         );
+    }
+}
+
+pub(crate) fn reclaim_focus_from_native_child(hwnd: HWND) {
+    unsafe {
+        let focus = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+        if !focus.is_invalid()
+            && focus != hwnd
+            && windows::Win32::UI::WindowsAndMessaging::IsChild(hwnd, focus).as_bool()
+        {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+        }
     }
 }

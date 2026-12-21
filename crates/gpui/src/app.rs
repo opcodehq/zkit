@@ -3259,6 +3259,15 @@ impl App {
 
     /// Starts loading an uncached asset and returns its result once available.
     ///
+    /// Return an already-loaded asset without starting a new load or subscribing.
+    pub fn peek_asset<A: Asset>(&self, source: &A::Source) -> Option<A::Output> {
+        let asset_id = (TypeId::of::<A>(), hash(source));
+        self.loading_assets
+            .get(&asset_id)?
+            .downcast_ref::<CachedLoad<A::Output>>()?
+            .get()
+    }
+
     /// Pending loads and completed results are cached until [`Self::remove_asset`].
     /// This method does not subscribe a view to completion notifications.
     pub fn fetch_asset<A: Asset>(&mut self, source: &A::Source) -> Option<A::Output> {

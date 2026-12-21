@@ -134,7 +134,9 @@ pub(crate) fn part_tile_hashes(
             PaintOperation::BackdropBlur(blur) => {
                 hasher.write_u8(3);
                 hasher.write_u32(blur.native_material);
-                hasher.write_u32(blur.blur_radius.0.to_bits());
+                hash_f32(blur.blur_radius.0, &mut hasher);
+                hash_bounds(&blur.bounds, &mut hasher);
+                hash_corners(&blur.corner_radii, &mut hasher);
             }
             PaintOperation::FastRoundedClip(clip) => clip.hash(&mut hasher),
         }
@@ -264,6 +266,7 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_hsla(&quad.border_color, hasher);
             hash_corners(&quad.corner_radii, hasher);
             hash_edges(&quad.border_widths, hasher);
+            hash_edge_fade(&quad.fade, hasher);
         }
         Primitive::Path(path) => {
             hasher.write_u8(2);
@@ -294,6 +297,8 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_hsla(&sprite.color, hasher);
             hash_tile(&sprite.tile, hasher);
             hash_transformation(&sprite.transformation, hasher);
+            hash_edge_fade(&sprite.fade, hasher);
+            hash_f32(sprite.blur, hasher);
         }
         Primitive::SubpixelSprite(sprite) => {
             hasher.write_u8(5);
@@ -302,6 +307,8 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_hsla(&sprite.color, hasher);
             hash_tile(&sprite.tile, hasher);
             hash_transformation(&sprite.transformation, hasher);
+            hash_edge_fade(&sprite.fade, hasher);
+            hash_f32(sprite.blur, hasher);
         }
         Primitive::PolychromeSprite(sprite) => {
             hasher.write_u8(6);
@@ -310,6 +317,8 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_bounds(&sprite.bounds, hasher);
             hash_mask(&sprite.content_mask, tile, hasher);
             hash_corners(&sprite.corner_radii, hasher);
+            hash_edge_fade(&sprite.fade, hasher);
+            hash_alpha_mask(&sprite.alpha_mask, hasher);
             hash_tile(&sprite.tile, hasher);
             // Atlas sprites keep this struct padding at zero; a dynamic
             // texture's sprite carries its content version, so a refreshed
@@ -324,6 +333,31 @@ fn hash_primitive(primitive: &Primitive, tile: &Bounds<ScaledPixels>, hasher: &m
             hash_mask(&surface.content_mask, tile, hasher);
         }
     }
+}
+
+fn hash_edge_fade(fade: &crate::EdgeFadeParams, hasher: &mut FxHasher) {
+    hash_f32(fade.top_y, hasher);
+    hash_f32(fade.bottom_y, hasher);
+    hash_f32(fade.band_top, hasher);
+    hash_f32(fade.band_bottom, hasher);
+    hash_f32(fade.left_x, hasher);
+    hash_f32(fade.right_x, hasher);
+    hash_f32(fade.band_left, hasher);
+    hash_f32(fade.band_right, hasher);
+    hash_f32(fade.clip_left, hasher);
+    hash_f32(fade.clip_top, hasher);
+    hash_f32(fade.clip_right, hasher);
+    hash_f32(fade.clip_bottom, hasher);
+    hash_f32(fade.clip_radius, hasher);
+}
+
+fn hash_alpha_mask(mask: &crate::ImageAlphaMaskParams, hasher: &mut FxHasher) {
+    hash_bounds(&mask.bounds, hasher);
+    hash_f32(mask.radius, hasher);
+    hash_f32(mask.feather, hasher);
+    hash_f32(mask.clearance, hasher);
+    hash_f32(mask.bottom_y, hasher);
+    hash_f32(mask.bottom_feather, hasher);
 }
 
 fn hash_f32(value: f32, hasher: &mut FxHasher) {

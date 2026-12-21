@@ -2215,6 +2215,14 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
     }
 
+    fn draw_layered(&self, scene: &gpui::Scene, overlay_start: usize, capture_input: bool) {
+        crate::fast::composition::draw_layered(&self.0, scene, overlay_start, capture_input)
+    }
+
+    fn enable_scene_overlay(&self) -> anyhow::Result<()> {
+        crate::fast::composition::enable_scene_overlay(&self.0)
+    }
+
     fn draw_composed(&self, scene: gpui::ComposedScene<'_>) {
         crate::fast::composition::draw_composed(&self.0, scene)
     }

@@ -77,6 +77,8 @@ pub(crate) struct StateInner {
     pub(crate) follow_state: FollowState,
     pub(crate) version: crate::fast::dependencies::StateVersion,
     pub(crate) fast_measure: crate::fast::list_measure::DeferredMeasure,
+    tail_reservation: Option<(usize, Pixels)>,
+    tail_extra: Pixels,
 }
 
 #[derive(Clone, Copy)]
@@ -331,9 +333,74 @@ impl ListState {
             follow_state: FollowState::default(),
             version: crate::fast::dependencies::StateVersion::default(),
             fast_measure: crate::fast::list_measure::DeferredMeasure::default(),
+            tail_reservation: None,
+            tail_extra: Pixels::ZERO,
         })));
         state.splice(0..0, item_count);
         state
+    }
+
+    /// Reserve enough height from `start` through the end of the list to keep
+    /// the last item at least `viewport_height - inset` tall in layout.
+    pub fn set_tail_reservation(&self, reservation: Option<(usize, Pixels)>) {
+        if self.0.borrow().tail_reservation == reservation {
+            return;
+        }
+        self.clear_tail_extra();
+        self.0.borrow_mut().tail_reservation = reservation;
+        self.0.borrow_mut().version.bump();
+    }
+
+    fn clear_tail_extra(&self) {
+        let state = &mut *self.0.borrow_mut();
+        if state.tail_extra == Pixels::ZERO || state.items.is_empty() {
+            return;
+        }
+        let last = state.items.summary().count - 1;
+        let mut cursor = state.items.cursor::<Count>(());
+        let mut items = cursor.slice(&Count(last), Bias::Right);
+        if let Some(item) = cursor.item() {
+            let size_hint = item.size_hint().map(|mut size| {
+                size.height = (size.height - state.tail_extra).max(Pixels::ZERO);
+                size
+            });
+            items.push(
+                ListItem::Unmeasured {
+                    size_hint,
+                    focus_handle: item.focus_handle(),
+                },
+                (),
+            );
+        }
+        drop(cursor);
+        state.items = items;
+        state.tail_extra = Pixels::ZERO;
+    }
+
+    /// Pixel coordinate in the measured height tree, including retained
+    /// hints. Does not mutate the viewport or its pending scroll adjustment.
+    pub fn offset_for_item(&self, ix: usize) -> Pixels {
+        let state = self.0.borrow();
+        let mut cursor = state.items.cursor::<ListItemSummary>(());
+        cursor
+            .summary::<_, ListItemSummary>(&Count(ix), Bias::Right)
+            .height
+    }
+
+    /// Whether measured natural content has consumed the tail reservation.
+    /// Unknown row heights contribute zero; retained hints remain estimates.
+    pub fn tail_reservation_filled(&self) -> bool {
+        let state = self.0.borrow();
+        let Some((start, inset)) = state.tail_reservation else {
+            return false;
+        };
+        let minimum =
+            (state.last_layout_bounds.unwrap_or_default().size.height - inset).max(Pixels::ZERO);
+        let mut cursor = state.items.cursor::<ListItemSummary>(());
+        let prefix = cursor
+            .summary::<_, ListItemSummary>(&Count(start), Bias::Right)
+            .height;
+        state.items.summary().height - state.tail_extra - prefix >= minimum
     }
 
     /// Set the list to measure all items in the list in the first layout phase.
@@ -510,6 +577,7 @@ impl ListState {
         old_range: Range<usize>,
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
+        self.clear_tail_extra();
         let state = &mut *self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
         crate::fast::list_measure::forget_reveal(state);
@@ -1071,6 +1139,54 @@ impl StateInner {
         crate::fast::list_measure::end_deferred(self);
     }
 
+    fn reserve_tail(
+        &mut self,
+        old_items: &SumTree<ListItem>,
+        measured_start: usize,
+        measured: &mut VecDeque<ListItem>,
+        layouts: &mut VecDeque<ItemLayout>,
+        applied: &mut Pixels,
+        viewport_height: Pixels,
+    ) -> Pixels {
+        let Some((start, inset)) = self.tail_reservation else {
+            return Pixels::ZERO;
+        };
+        let minimum = (viewport_height - inset).max(Pixels::ZERO);
+        let count = old_items.summary().count;
+        if measured.is_empty() || measured_start + measured.len() != count || start >= count {
+            return Pixels::ZERO;
+        }
+        let mut cursor = old_items.cursor::<ListItemSummary>(());
+        cursor.seek(&Count(start), Bias::Right);
+        let earlier: ListItemSummary =
+            cursor.summary(&Count(measured_start.max(start)), Bias::Right);
+        if earlier.has_unknown_height {
+            self.tail_extra = Pixels::ZERO;
+            return Pixels::ZERO;
+        }
+        let mut natural = earlier.height;
+        for (ix, item) in measured.iter().enumerate() {
+            if measured_start + ix >= start {
+                natural += item.size().unwrap().height;
+            }
+        }
+        natural -= *applied;
+        let extra = (minimum - natural).max(Pixels::ZERO);
+        let delta = extra - *applied;
+        if let Some(ListItem::Measured { size, .. }) = measured.back_mut() {
+            size.height += delta;
+        }
+        if let Some(layout) = layouts
+            .back_mut()
+            .filter(|layout| layout.index + 1 == count)
+        {
+            layout.size.height += delta;
+        }
+        *applied = extra;
+        self.tail_extra = extra;
+        delta
+    }
+
     fn layout_items(
         &mut self,
         available_width: Option<Pixels>,
@@ -1122,13 +1238,16 @@ impl StateInner {
             }
 
             let item_index = scroll_top.item_ix + ix;
-            let (size, ready) = if (visible_height >= available_height
-                || crate::fast::layers::lists::keeps_row(
-                    window,
-                    &self.version,
-                    item_index,
-                    item.size().is_some(),
-                ))
+            let force_tail_measure =
+                self.tail_reservation.is_some() && item_index + 1 == old_items.summary().count;
+            let (size, ready) = if !force_tail_measure
+                && (visible_height >= available_height
+                    || crate::fast::layers::lists::keeps_row(
+                        window,
+                        &self.version,
+                        item_index,
+                        item.size().is_some(),
+                    ))
                 && let Some(size) = item.size()
             {
                 (size, self.is_item_ready(item_index, cx))
@@ -1175,6 +1294,15 @@ impl StateInner {
                 break;
             }
         }
+        let mut applied_tail_extra = Pixels::ZERO;
+        rendered_height += self.reserve_tail(
+            &old_items,
+            scroll_top.item_ix,
+            &mut measured_items,
+            &mut item_layouts,
+            &mut applied_tail_extra,
+            available_height,
+        );
         rendered_height += padding.bottom;
 
         // Prepare to start walking upward from the item at the scroll top.
@@ -1221,6 +1349,14 @@ impl StateInner {
                 item_layouts.drain(..item_layouts.len() - forward_layout_count);
                 rendered_focused_item = forward_focused;
             } else {
+                rendered_height += self.reserve_tail(
+                    &old_items,
+                    cursor.start().0,
+                    &mut measured_items,
+                    &mut item_layouts,
+                    &mut applied_tail_extra,
+                    available_height,
+                );
                 scroll_top = ListOffset {
                     item_ix: cursor.start().0,
                     offset_in_item: rendered_height - available_height,

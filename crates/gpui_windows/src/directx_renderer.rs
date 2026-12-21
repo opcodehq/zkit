@@ -40,6 +40,56 @@ pub(crate) struct FontInfo {
     pub is_bgr: bool,
 }
 
+struct OverlayPlane {
+    resources: DirectXResources,
+    layer: IDCompositionVisual,
+    visual: IDCompositionVisual,
+    attached: bool,
+}
+
+impl OverlayPlane {
+    fn new(
+        devices: &DirectXRendererDevices,
+        composition: &DirectComposition,
+        width: u32,
+        height: u32,
+        hwnd: HWND,
+    ) -> Result<Self> {
+        let resources = DirectXResources::new(devices, width, height, hwnd, false)
+            .context("Creating overlay resources")?;
+        unsafe {
+            let layer = composition.comp_device.CreateVisual()?;
+            let visual = composition.comp_device.CreateVisual()?;
+            visual.SetContent(&resources.swap_chain)?;
+            composition
+                .comp_visual
+                .AddVisual(&layer, false, None::<&IDCompositionVisual>)?;
+            composition.comp_visual.AddVisual(&visual, true, &layer)?;
+            composition.comp_device.Commit()?;
+            Ok(Self {
+                resources,
+                layer,
+                visual,
+                attached: true,
+            })
+        }
+    }
+
+    fn set_attached(&mut self, attached: bool) -> Result<()> {
+        if self.attached != attached {
+            unsafe {
+                if attached {
+                    self.visual.SetContent(&self.resources.swap_chain)?;
+                } else {
+                    self.visual.SetContent(None::<&windows::core::IUnknown>)?;
+                }
+            }
+            self.attached = attached;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct DirectXRenderer {
     hwnd: HWND,
     pub(crate) atlas: Arc<DirectXAtlas>,
@@ -48,6 +98,9 @@ pub(crate) struct DirectXRenderer {
     pub(crate) globals: DirectXGlobalElements,
     pub(crate) pipelines: DirectXRenderPipelines,
     pub(crate) direct_composition: Option<DirectComposition>,
+    overlay: Option<OverlayPlane>,
+    overlay_requested: bool,
+    overlay_generation: u64,
     backdrop_source: Option<ID3D11Texture2D>,
     font_info: &'static FontInfo,
 
@@ -200,6 +253,9 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            overlay: None,
+            overlay_requested: false,
+            overlay_generation: 0,
             backdrop_source: None,
             font_info: Self::get_font_info(),
             width: 1,
@@ -302,6 +358,7 @@ impl DirectXRenderer {
             }
 
             self.direct_composition.take();
+            self.overlay.take();
             self.devices.take();
         }
 
@@ -344,7 +401,124 @@ impl DirectXRenderer {
         self.direct_composition = direct_composition;
         crate::fast::composition::recreate(self)?;
         self.skip_draws = true;
+        if self.overlay_requested {
+            self.enable_overlay()?;
+        }
         Ok(())
+    }
+
+    /// Create the native layer and overlay plane (idempotent).
+    pub(crate) fn enable_overlay(&mut self) -> Result<()> {
+        if self.overlay.is_some() {
+            return Ok(());
+        }
+        let composition = self
+            .direct_composition
+            .as_ref()
+            .context("Native scene overlays require DirectComposition")?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.overlay = Some(OverlayPlane::new(
+            devices,
+            composition,
+            self.width,
+            self.height,
+            self.hwnd,
+        )?);
+        self.overlay_requested = true;
+        self.overlay_generation += 1;
+        Ok(())
+    }
+
+    pub(crate) fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    pub(crate) fn native_composition(&self) -> Option<NativeComposition> {
+        let composition = self.direct_composition.as_ref()?;
+        let overlay = self.overlay.as_ref()?;
+        Some(NativeComposition {
+            device: composition.comp_device.as_raw(),
+            layer: overlay.layer.as_raw(),
+            generation: self.overlay_generation,
+        })
+    }
+
+    pub(crate) fn draw_layered(
+        &mut self,
+        scene: &Scene,
+        overlay_start: usize,
+        background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        if self.overlay.is_none() {
+            return self.draw(scene, background_appearance);
+        }
+        if self.skip_draws || !crate::fast::device_recovery::can_draw(self) {
+            return Ok(());
+        }
+        let split = overlay_start.min(scene.len());
+        if split == scene.len() {
+            self.draw_scene(scene, background_appearance)?;
+            self.present()?;
+            self.overlay.as_mut().unwrap().set_attached(false)?;
+        } else {
+            let mut base = Scene::default();
+            base.replay(0..split, scene);
+            base.finish();
+            let mut overlay = Scene::default();
+            overlay.replay(split..scene.len(), scene);
+            overlay.finish();
+            self.draw_scene(&base, background_appearance)?;
+            if !overlay.backdrop_blurs.is_empty() {
+                self.backdrop_source = self
+                    .resources
+                    .as_ref()
+                    .and_then(|resources| resources.render_target.clone());
+            }
+            self.swap_overlay_resources();
+            let drawn = self
+                .draw_scene(&overlay, WindowBackgroundAppearance::Transparent)
+                .and_then(|_| self.present());
+            self.swap_overlay_resources();
+            self.backdrop_source = None;
+            drawn?;
+            self.present()?;
+            self.overlay.as_mut().unwrap().set_attached(true)?;
+        }
+        if let Some(composition) = &self.direct_composition {
+            unsafe { composition.comp_device.Commit()? };
+        }
+        Ok(())
+    }
+
+    fn swap_overlay_resources(&mut self) {
+        let overlay = self.overlay.as_mut().expect("overlay missing");
+        std::mem::swap(
+            self.resources.as_mut().expect("resources missing"),
+            &mut overlay.resources,
+        );
+    }
+
+    fn resize_resources(
+        devices: &DirectXRendererDevices,
+        resources: &mut DirectXResources,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        resources.render_target.take();
+        resources.render_target_view.take();
+        unsafe {
+            resources
+                .swap_chain
+                .ResizeBuffers(
+                    BUFFER_COUNT as u32,
+                    width,
+                    height,
+                    RENDER_TARGET_FORMAT,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .context("Failed to resize swap chain")?;
+        }
+        resources.recreate_resources(devices, width, height)
     }
 
     pub(crate) fn draw(
@@ -377,16 +551,15 @@ impl DirectXRenderer {
             _ => [0.0f32; 4],
         })?;
         self.upload_scene_buffers(scene)?;
-        if scene.backdrop_blurs.is_empty() {
-            if let Some(resources) = self.resources.as_mut()
-                && let Some(backdrop) = resources.backdrop.as_mut()
-                && backdrop.expire()
-            {
-                resources.backdrop = None;
-            }
-            if crate::fast::frame::draw_batches(self, scene)? {
-                return Ok(());
-            }
+        if scene.backdrop_blurs.is_empty()
+            && let Some(resources) = self.resources.as_mut()
+            && let Some(backdrop) = resources.backdrop.as_mut()
+            && backdrop.expire()
+        {
+            resources.backdrop = None;
+        }
+        if crate::fast::frame::draw_batches(self, scene)? {
+            return Ok(());
         }
 
         let annotation = self
@@ -439,6 +612,9 @@ impl DirectXRenderer {
                     scene.surfaces.len(),
                 )
             })?;
+        }
+        for blur in blurs {
+            self.draw_backdrop_blur(blur)?;
         }
         Ok(())
     }
@@ -534,28 +710,11 @@ impl DirectXRenderer {
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
-        let resources = self.resources.as_mut().context("resources missing")?;
-        resources.render_target.take();
-        resources.render_target_view.take();
-
-        // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
-        // The app might have moved to a monitor that's attached to a different graphics device.
-        // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
-        // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        unsafe {
-            resources
-                .swap_chain
-                .ResizeBuffers(
-                    BUFFER_COUNT as u32,
-                    width,
-                    height,
-                    RENDER_TARGET_FORMAT,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .context("Failed to resize swap chain")?;
+        if let Some(overlay) = self.overlay.as_mut() {
+            Self::resize_resources(devices, &mut overlay.resources, width, height)?;
         }
-
-        resources.recreate_resources(devices, width, height)?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        Self::resize_resources(devices, resources, width, height)?;
 
         unsafe {
             devices

@@ -120,8 +120,22 @@ pub(crate) fn draw_primitives_to_texture(
         }),
     )?;
     let mut path_batches = path_batches.iter().enumerate();
+    let mut pending_blurs = scene.backdrop_blurs.iter().peekable();
 
     for batch in scene.batches() {
+        while pending_blurs
+            .peek()
+            .is_some_and(|blur| blur.order <= batch.first_order(scene))
+        {
+            let blur = *pending_blurs.next().unwrap();
+            command_encoder = renderer.apply_backdrop_blur(
+                blur,
+                texture,
+                viewport_size,
+                &command_buffer,
+                command_encoder,
+            )?;
+        }
         match batch {
             PrimitiveBatch::Shadows(range) => {
                 renderer.draw_shadows(range, instance_bindings, viewport_size, &command_encoder)
@@ -201,6 +215,15 @@ pub(crate) fn draw_primitives_to_texture(
             }
             PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
         }
+    }
+    for blur in pending_blurs {
+        command_encoder = renderer.apply_backdrop_blur(
+            *blur,
+            texture,
+            viewport_size,
+            &command_buffer,
+            command_encoder,
+        )?;
     }
 
     command_encoder.endEncoding();

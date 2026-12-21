@@ -242,6 +242,15 @@ fn plan_scene<'a>(
     index
 }
 
+pub(crate) struct BackdropDraw<'a> {
+    pub(crate) surface_texture: &'a wgpu::Texture,
+    pub(crate) surface_size: gpui::Size<gpui::DevicePixels>,
+    pub(crate) scratch: &'a mut Option<crate::wgpu_renderer::BackdropScratch>,
+    pub(crate) params_buffer: &'a wgpu::Buffer,
+    pub(crate) sampler: &'a wgpu::Sampler,
+    pub(crate) slot_stride: u64,
+}
+
 /// Forwarded to by `WgpuRendererCore::record_frame`, which draws both the
 /// windows' frames and the headless renderer's. Records and submits the
 /// frame. The storage-buffer and WebGL instance-texture transports share the
@@ -250,9 +259,25 @@ pub(crate) fn record_frame(
     renderer: &mut WgpuRendererCore,
     scene: &Scene,
     frame_view: &wgpu::TextureView,
+    surface_texture: Option<&wgpu::Texture>,
+    surface_size: gpui::Size<gpui::DevicePixels>,
     clear_color: wgpu::Color,
 ) -> Result<Option<wgpu::SubmissionIndex>> {
-    record_into(renderer, scene, frame_view, clear_color).map(Some)
+    let mut scratch = renderer.resources.backdrop_scratch.take();
+    let slot_stride = renderer.backdrop_slot_stride;
+    let params_buffer = renderer.resources.backdrop_blur_params_buffer.clone();
+    let sampler = renderer.resources.backdrop_blur_sampler.clone();
+    let backdrop = surface_texture.map(|surface_texture| BackdropDraw {
+        surface_texture,
+        surface_size,
+        scratch: &mut scratch,
+        params_buffer: &params_buffer,
+        sampler: &sampler,
+        slot_stride,
+    });
+    let result = record_into_with_backdrop(renderer, scene, frame_view, clear_color, backdrop);
+    renderer.resources.backdrop_scratch = scratch;
+    result.map(Some)
 }
 
 /// Records `scene` into `frame_view`, cleared to `clear` first, and submits it.
@@ -262,12 +287,22 @@ pub(crate) fn record_into(
     frame_view: &wgpu::TextureView,
     clear: wgpu::Color,
 ) -> Result<wgpu::SubmissionIndex> {
+    record_into_with_backdrop(host, scene, frame_view, clear, None)
+}
+
+fn record_into_with_backdrop(
+    host: &mut impl FrameHost,
+    scene: &Scene,
+    frame_view: &wgpu::TextureView,
+    clear: wgpu::Color,
+    backdrop: Option<BackdropDraw<'_>>,
+) -> Result<wgpu::SubmissionIndex> {
     // The state is taken for the frame so that it can change while the host
     // lends out the GPU objects. The uploaded globals stay with the host,
     // which tells the frame's alpha mode by them.
     let mut state = std::mem::take(host.frame_state());
     std::mem::swap(&mut state.globals, &mut host.frame_state().globals);
-    let result = record_with(host, &mut state, scene, frame_view, clear);
+    let result = record_with(host, &mut state, scene, frame_view, clear, backdrop);
     std::mem::swap(&mut state.globals, &mut host.frame_state().globals);
     *host.frame_state() = state;
     result
@@ -279,6 +314,7 @@ fn record_with(
     scene: &Scene,
     frame_view: &wgpu::TextureView,
     clear: wgpu::Color,
+    backdrop: Option<BackdropDraw<'_>>,
 ) -> Result<wgpu::SubmissionIndex> {
     state.bind_groups.begin_frame();
 
@@ -328,7 +364,7 @@ fn record_with(
             let target = host.target()?;
             state.layers.prepare(&target, &scene.layers, &planned);
             Ok(record(
-                &target, state, scene, frame_view, clear, &rasters, &raster_indices, &scenes, &uploads, &paths,
+                &target, state, scene, frame_view, clear, &rasters, &raster_indices, &scenes, &uploads, &paths, backdrop,
             ))
         });
     if result.is_err() {
@@ -597,6 +633,7 @@ fn record(
     scenes: &[PlannedScene],
     uploads: &[SceneUpload],
     paths: &PathUpload,
+    backdrop: Option<BackdropDraw<'_>>,
 ) -> wgpu::SubmissionIndex {
     let graph = DrawGraph { scenes, uploads };
     let mut encoder = target
@@ -640,6 +677,7 @@ fn record(
             },
             graph: &graph,
         },
+        backdrop,
     );
     target.queue.submit(std::iter::once(encoder.finish()))
 }
@@ -762,6 +800,7 @@ pub(crate) fn draw_scene(
     state: &FrameState,
     encoder: &mut wgpu::CommandEncoder,
     draw: &SceneDraw,
+    mut backdrop: Option<BackdropDraw<'_>>,
 ) {
     let pipelines = target.pipelines;
     let texture_bind_group = |label: &str, view: &wgpu::TextureView| {
@@ -815,7 +854,32 @@ pub(crate) fn draw_scene(
     });
     let mut pass = begin_main_pass(encoder, draw.view, draw.label, draw.clear);
     let mut bound = PassState::default();
+    let mut pending_blurs = draw.scene.backdrop_blurs.iter().enumerate().peekable();
     for step in steps {
+        if std::ptr::eq(step.scene, draw.scene)
+            && let Some(backdrop) = backdrop.as_mut()
+        {
+            while pending_blurs
+                .peek()
+                .is_some_and(|(_, blur)| blur.order <= step.batch.first_order(draw.scene))
+            {
+                let (blur_index, blur) = pending_blurs.next().unwrap();
+                if blur_index >= crate::wgpu_renderer::BACKDROP_MAX_BLURS {
+                    continue;
+                }
+                drop(pass);
+                let blurred = WgpuRendererCore::process_backdrop_blur_target(
+                    target, backdrop, encoder, blur, blur_index,
+                );
+                pass = begin_main_pass(encoder, draw.view, "main_pass_continued", None);
+                if blurred {
+                    WgpuRendererCore::draw_backdrop_composite_target(
+                        target, backdrop, blur_index, &mut pass,
+                    );
+                }
+                bound = PassState::default();
+            }
+        }
         let path_key = step.path_key();
         let upload = step.upload;
         let scene = step.scene;
@@ -963,6 +1027,23 @@ pub(crate) fn draw_scene(
             // Surfaces are macOS-only for video playback and are not
             // implemented by the WGPU renderer.
             PrimitiveBatch::Surfaces(_surfaces) => {}
+        }
+    }
+    if let Some(backdrop) = backdrop.as_mut() {
+        for (blur_index, blur) in pending_blurs {
+            if blur_index >= crate::wgpu_renderer::BACKDROP_MAX_BLURS {
+                continue;
+            }
+            drop(pass);
+            let blurred = WgpuRendererCore::process_backdrop_blur_target(
+                target, backdrop, encoder, blur, blur_index,
+            );
+            pass = begin_main_pass(encoder, draw.view, "main_pass_continued", None);
+            if blurred {
+                WgpuRendererCore::draw_backdrop_composite_target(
+                    target, backdrop, blur_index, &mut pass,
+                );
+            }
         }
     }
     drop(pass);

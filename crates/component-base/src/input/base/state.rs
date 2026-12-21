@@ -163,18 +163,22 @@ pub(crate) fn init(cx: &mut App) {
             },
             Some(CONTEXT),
         ),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-enter"
-            } else {
-                "ctrl-enter"
-            },
-            Enter {
+        KeyBinding::load(
+            "secondary-enter",
+            Box::new(Enter {
                 secondary: true,
                 shift: false,
-            },
-            Some(CONTEXT),
-        ),
+            }),
+            Some(
+                gpui::KeyBindingContextPredicate::parse(CONTEXT)
+                    .expect("input context predicate is valid")
+                    .into(),
+            ),
+            false,
+            None,
+            cx,
+        )
+        .expect("secondary-enter keybinding is valid"),
         KeyBinding::new("escape", Escape, Some(CONTEXT)),
         KeyBinding::new("up", MoveUp, Some(CONTEXT)),
         KeyBinding::new("down", MoveDown, Some(CONTEXT)),

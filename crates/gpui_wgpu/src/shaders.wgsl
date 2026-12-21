@@ -695,7 +695,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return blend_color(background_color, 1.0);
+        return blend_color(background_color, edge_fade);
     }
 
     // Signed distance of the point to the outside edge of the quad's border. It
@@ -934,7 +934,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                     saturate(antialias_threshold - inner_sdf));
     }
 
-    return blend_color(color, saturate(antialias_threshold - outer_sdf) * edge_fade_alpha(input.position.xy, quad.fade));
+    return blend_color(color, saturate(antialias_threshold - outer_sdf) * edge_fade);
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two

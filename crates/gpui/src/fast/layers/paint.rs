@@ -565,16 +565,36 @@ fn apply_fade(primitive: &mut Primitive, fade: EdgeFadeParams) {
     if fade == EdgeFadeParams::default() {
         return;
     }
-    let set = |target: &mut EdgeFadeParams| {
-        if *target == EdgeFadeParams::default() {
-            *target = fade;
+    let merge = |target: &mut EdgeFadeParams| {
+        if target.band_top <= 0.0 && fade.band_top > 0.0 {
+            target.top_y = fade.top_y;
+            target.band_top = fade.band_top;
+        }
+        if target.band_bottom <= 0.0 && fade.band_bottom > 0.0 {
+            target.bottom_y = fade.bottom_y;
+            target.band_bottom = fade.band_bottom;
+        }
+        if target.band_left <= 0.0 && fade.band_left > 0.0 {
+            target.left_x = fade.left_x;
+            target.band_left = fade.band_left;
+        }
+        if target.band_right <= 0.0 && fade.band_right > 0.0 {
+            target.right_x = fade.right_x;
+            target.band_right = fade.band_right;
+        }
+        if target.clip_radius <= 0.0 && fade.clip_radius > 0.0 {
+            target.clip_left = fade.clip_left;
+            target.clip_top = fade.clip_top;
+            target.clip_right = fade.clip_right;
+            target.clip_bottom = fade.clip_bottom;
+            target.clip_radius = fade.clip_radius;
         }
     };
     match primitive {
-        Primitive::Quad(p) => set(&mut p.fade),
-        Primitive::MonochromeSprite(p) => set(&mut p.fade),
-        Primitive::SubpixelSprite(p) => set(&mut p.fade),
-        Primitive::PolychromeSprite(p) => set(&mut p.fade),
+        Primitive::Quad(p) => merge(&mut p.fade),
+        Primitive::MonochromeSprite(p) => merge(&mut p.fade),
+        Primitive::SubpixelSprite(p) => merge(&mut p.fade),
+        Primitive::PolychromeSprite(p) => merge(&mut p.fade),
         Primitive::Shadow(_)
         | Primitive::Path(_)
         | Primitive::Underline(_)

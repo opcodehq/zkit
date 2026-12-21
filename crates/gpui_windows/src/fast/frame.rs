@@ -94,6 +94,62 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
     if capturing && scene.layers.frames.is_empty() {
         return Ok(false);
     }
+    if scene.backdrop_blurs.is_empty() {
+        let resources = renderer.resources.as_ref().context("resources missing")?;
+        let target = Target {
+            device: &devices.device,
+            device_context: &devices.device_context,
+            atlas: &renderer.atlas,
+            globals: &renderer.globals,
+            paths: Some(PathTargets::of(resources)),
+        };
+        draw_scene(
+            &target,
+            &mut renderer.pipelines,
+            &mut renderer.fast_frame,
+            scene,
+        )?;
+        return Ok(true);
+    }
+
+    let mut blurs = scene.backdrop_blurs.iter().peekable();
+    renderer.fast_frame.state.forget();
+    let mut restore_upload = false;
+    for batch in scene.batches() {
+        if blurs.peek().is_some() {
+            let order = batch.first_order(scene);
+            let mut blurred = false;
+            while blurs.peek().is_some_and(|blur| blur.order <= order) {
+                renderer.draw_backdrop_blur(blurs.next().unwrap())?;
+                blurred = true;
+            }
+            if blurred {
+                renderer.fast_frame.state.forget();
+            }
+        }
+        let devices = renderer.devices.as_ref().context("devices missing")?;
+        let resources = renderer.resources.as_ref().context("resources missing")?;
+        let target = Target {
+            device: &devices.device,
+            device_context: &devices.device_context,
+            atlas: &renderer.atlas,
+            globals: &renderer.globals,
+            paths: Some(PathTargets::of(resources)),
+        };
+        draw_single_batch(
+            &target,
+            &mut renderer.pipelines,
+            &mut renderer.fast_frame,
+            scene,
+            batch,
+            None,
+            &mut restore_upload,
+        )?;
+    }
+    for blur in blurs {
+        renderer.draw_backdrop_blur(blur)?;
+    }
+    let devices = renderer.devices.as_ref().context("devices missing")?;
     let resources = renderer.resources.as_ref().context("resources missing")?;
     let target = Target {
         device: &devices.device,
@@ -102,12 +158,7 @@ pub(crate) fn draw_batches(renderer: &mut DirectXRenderer, scene: &Scene) -> Res
         globals: &renderer.globals,
         paths: Some(PathTargets::of(resources)),
     };
-    draw_scene(
-        &target,
-        &mut renderer.pipelines,
-        &mut renderer.fast_frame,
-        scene,
-    )?;
+    crate::fast::rounded_clip::bind(&target, &mut renderer.fast_frame.rounded_masks, None)?;
     Ok(true)
 }
 
@@ -166,142 +217,163 @@ pub(crate) fn draw_scene_masked(
     scene: &Scene,
     mask: Option<&ID3D11ShaderResourceView>,
 ) -> Result<()> {
+    frame.state.forget();
+    let mut restore_upload = false;
+
+    for batch in scene.batches() {
+        draw_single_batch(
+            target,
+            pipelines,
+            frame,
+            scene,
+            batch,
+            mask,
+            &mut restore_upload,
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_single_batch(
+    target: &Target<'_>,
+    pipelines: &mut DirectXRenderPipelines,
+    frame: &mut FrameState,
+    scene: &Scene,
+    batch: PrimitiveBatch,
+    mask: Option<&ID3D11ShaderResourceView>,
+    restore_upload: &mut bool,
+) -> Result<()> {
     let batch_params = target
         .globals
         .batch_params_buffer
         .as_ref()
         .context("batch params buffer missing")?;
     let device_context = target.device_context;
-    frame.state.forget();
-    let mut restore_upload = false;
 
-    for batch in scene.batches() {
-        if let PrimitiveBatch::PolychromeSprites {
-            texture_id,
-            ref range,
-        } = batch
-            && let Some(group) = crate::fast::rounded_clip::group(scene, texture_id)
-        {
-            for index in range.clone() {
-                crate::fast::rounded_clip::draw_group(
-                    target,
-                    pipelines,
-                    frame,
-                    group,
-                    &scene.polychrome_sprites[index],
-                    mask,
-                )?;
-            }
-            restore_upload = true;
-            continue;
+    if let PrimitiveBatch::PolychromeSprites {
+        texture_id,
+        ref range,
+    } = batch
+        && let Some(group) = crate::fast::rounded_clip::group(scene, texture_id)
+    {
+        for index in range.clone() {
+            crate::fast::rounded_clip::draw_group(
+                target,
+                pipelines,
+                frame,
+                group,
+                &scene.polychrome_sprites[index],
+                mask,
+            )?;
         }
-        if restore_upload {
-            upload(target, pipelines, scene)?;
-            restore_upload = false;
+        *restore_upload = true;
+        return Ok(());
+    }
+    if *restore_upload {
+        upload(target, pipelines, scene)?;
+        *restore_upload = false;
+    }
+    crate::fast::rounded_clip::bind(target, &mut frame.rounded_masks, mask)?;
+    let FrameState {
+        state,
+        path_vertices,
+        path_sprites,
+        layers,
+        ..
+    } = frame;
+    let mut draw = Draw {
+        device_context,
+        state,
+        batch_params,
+        sampler: &target.globals.sampler,
+    };
+    match batch {
+        PrimitiveBatch::Shadows(range) => {
+            draw.instances(&pipelines.shadow_pipeline, range.start, range.len(), None)
         }
-        crate::fast::rounded_clip::bind(target, &mut frame.rounded_masks, mask)?;
-        let FrameState {
-            state,
-            path_vertices,
-            path_sprites,
-            layers,
-            ..
-        } = frame;
-        let mut draw = Draw {
-            device_context,
-            state,
-            batch_params,
-            sampler: &target.globals.sampler,
-        };
-        match batch {
-            PrimitiveBatch::Shadows(range) => {
-                draw.instances(&pipelines.shadow_pipeline, range.start, range.len(), None)
+        PrimitiveBatch::Quads(range) => {
+            draw.instances(&pipelines.quad_pipeline, range.start, range.len(), None)
+        }
+        PrimitiveBatch::Paths(range) => {
+            let paths = &scene.paths[range];
+            if paths.is_empty() {
+                return Ok(());
             }
-            PrimitiveBatch::Quads(range) => {
-                draw.instances(&pipelines.quad_pipeline, range.start, range.len(), None)
-            }
-            PrimitiveBatch::Paths(range) => {
-                let paths = &scene.paths[range];
-                if paths.is_empty() {
-                    continue;
-                }
-                let Some(targets) = &target.paths else {
-                    // Layer tiles never hold paths (spec §5.6).
-                    debug_assert!(false, "paths drawn into a target without path textures");
-                    continue;
-                };
-                rasterize_paths(
+            let Some(targets) = &target.paths else {
+                // Layer tiles never hold paths (spec §5.6).
+                debug_assert!(false, "paths drawn into a target without path textures");
+                return Ok(());
+            };
+            rasterize_paths(
+                &mut draw,
+                target.device,
+                targets,
+                &mut pipelines.path_rasterization_pipeline,
+                path_vertices,
+                paths,
+            )
+            .and_then(|()| {
+                composite_paths(
                     &mut draw,
                     target.device,
                     targets,
-                    &mut pipelines.path_rasterization_pipeline,
-                    path_vertices,
+                    &mut pipelines.path_sprite_pipeline,
+                    path_sprites,
                     paths,
                 )
-                .and_then(|()| {
-                    composite_paths(
-                        &mut draw,
-                        target.device,
-                        targets,
-                        &mut pipelines.path_sprite_pipeline,
-                        path_sprites,
-                        paths,
-                    )
-                })
-            }
-            PrimitiveBatch::Underlines(range) => draw.instances(
-                &pipelines.underline_pipeline,
-                range.start,
-                range.len(),
-                None,
-            ),
-            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                // The atlas has released the texture; upstream skips the batch.
-                let Some([view]) = target.atlas.get_texture_view(texture_id) else {
-                    continue;
-                };
-                let pipeline = &pipelines.mono_sprites;
-                draw.instances(pipeline, range.start, range.len(), Some(&view))
-            }
-            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                // The atlas has released the texture; upstream skips the batch.
-                let Some([view]) = target.atlas.get_texture_view(texture_id) else {
-                    continue;
-                };
-                let pipeline = &pipelines.subpixel_sprites;
-                draw.instances(pipeline, range.start, range.len(), Some(&view))
-            }
-            PrimitiveBatch::PolychromeSprites { texture_id, range }
-                if composite::is_layer_texture(texture_id) =>
-            {
-                let sprites = &scene.polychrome_sprites;
-                composite::tile_runs(sprites, range).try_for_each(|run| {
-                    let Some(view) =
-                        composite::texture_for_run(layers, texture_id, &sprites[run.clone()])
-                    else {
-                        return Ok(());
-                    };
-                    let pipeline = &pipelines.poly_sprites;
-                    let sampler = std::mem::replace(&mut draw.sampler, layers.sampler());
-                    let drawn = draw.instances(pipeline, run.start, run.len(), Some(view));
-                    draw.sampler = sampler;
-                    drawn
-                })
-            }
-            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                // The atlas has released the texture; upstream skips the batch.
-                let Some([view]) = target.atlas.get_texture_view(texture_id) else {
-                    continue;
+            })
+        }
+        PrimitiveBatch::Underlines(range) => draw.instances(
+            &pipelines.underline_pipeline,
+            range.start,
+            range.len(),
+            None,
+        ),
+        PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+            // The atlas has released the texture; upstream skips the batch.
+            let Some([view]) = target.atlas.get_texture_view(texture_id) else {
+                return Ok(());
+            };
+            let pipeline = &pipelines.mono_sprites;
+            draw.instances(pipeline, range.start, range.len(), Some(&view))
+        }
+        PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+            // The atlas has released the texture; upstream skips the batch.
+            let Some([view]) = target.atlas.get_texture_view(texture_id) else {
+                return Ok(());
+            };
+            let pipeline = &pipelines.subpixel_sprites;
+            draw.instances(pipeline, range.start, range.len(), Some(&view))
+        }
+        PrimitiveBatch::PolychromeSprites { texture_id, range }
+            if composite::is_layer_texture(texture_id) =>
+        {
+            let sprites = &scene.polychrome_sprites;
+            composite::tile_runs(sprites, range).try_for_each(|run| {
+                let Some(view) =
+                    composite::texture_for_run(layers, texture_id, &sprites[run.clone()])
+                else {
+                    return Ok(());
                 };
                 let pipeline = &pipelines.poly_sprites;
-                draw.instances(pipeline, range.start, range.len(), Some(&view))
-            }
-            // Upstream draws nothing for surfaces on Windows either.
-            PrimitiveBatch::Surfaces(_) => Ok(()),
+                let sampler = std::mem::replace(&mut draw.sampler, layers.sampler());
+                let drawn = draw.instances(pipeline, run.start, run.len(), Some(view));
+                draw.sampler = sampler;
+                drawn
+            })
         }
-        .with_context(|| scene_too_large(scene))?;
+        PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+            // The atlas has released the texture; upstream skips the batch.
+            let Some([view]) = target.atlas.get_texture_view(texture_id) else {
+                return Ok(());
+            };
+            let pipeline = &pipelines.poly_sprites;
+            draw.instances(pipeline, range.start, range.len(), Some(&view))
+        }
+        // Upstream draws nothing for surfaces on Windows either.
+        PrimitiveBatch::Surfaces(_) => Ok(()),
     }
-    Ok(())
+    .with_context(|| scene_too_large(scene))
 }
 
 /// What every batch's draw needs.

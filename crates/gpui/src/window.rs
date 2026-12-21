@@ -5563,7 +5563,7 @@ impl Window {
                 })?
                 .expect("Callback above only errors or returns Some");
             let blur_px = (blur.0 * scale_factor).max(0.0);
-            let blur_pad = ScaledPixels((blur_px * 3.0).ceil());
+            let blur_pad = ScaledPixels(blur_px * 3.0);
             let glyph_bounds = Bounds {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),

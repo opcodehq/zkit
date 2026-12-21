@@ -899,19 +899,19 @@ impl MetalRenderer {
             if self.blur_free_frames >= 30 {
                 self.release_backdrop_resources();
             }
-            if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
-                self,
-                scene,
-                instance_bindings,
-                writer,
-                texture,
-                viewport_size,
-                surface_textures,
-            )? {
-                return Ok(command_buffer);
-            }
         } else {
             self.blur_free_frames = 0;
+        }
+        if let Some(command_buffer) = crate::fast::paths::draw_primitives_to_texture(
+            self,
+            scene,
+            instance_bindings,
+            writer,
+            texture,
+            viewport_size,
+            surface_textures,
+        )? {
+            return Ok(command_buffer);
         }
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue
@@ -939,79 +939,13 @@ impl MetalRenderer {
                 .is_some_and(|blur| blur.order <= batch.first_order(scene))
             {
                 let blur = *pending_blurs.next().unwrap();
-                let sigma = blur.blur_radius.0.max(1.0);
-                let padding = (sigma * 3.0).ceil() + 2.0;
-                let visible = blur.bounds.intersect(&blur.content_mask.bounds);
-                let drawable_width = texture.width() as i64;
-                let drawable_height = texture.height() as i64;
-                let x0 = ((visible.origin.x.0 - padding).floor() as i64).max(0);
-                let y0 = ((visible.origin.y.0 - padding).floor() as i64).max(0);
-                let x1 = (((visible.origin.x.0 + visible.size.width.0) + padding).ceil() as i64)
-                    .min(drawable_width);
-                let y1 = (((visible.origin.y.0 + visible.size.height.0) + padding).ceil() as i64)
-                    .min(drawable_height);
-                if x1 <= x0 || y1 <= y0 {
-                    continue;
-                }
-                command_encoder.endEncoding();
-                let (scratch, blurred) = self.ensure_backdrop_scratch(
-                    (x1 - x0) as usize,
-                    (y1 - y0) as usize,
-                    drawable_width as usize,
-                    drawable_height as usize,
-                    texture.pixelFormat(),
-                )?;
-                let copy_x = x0.min(drawable_width - scratch.width() as i64).max(0) as usize;
-                let copy_y = y0.min(drawable_height - scratch.height() as i64).max(0) as usize;
-                if let Some(blit) = command_buffer.blitCommandEncoder() {
-                    // SAFETY: copy region is clamped inside both source and destination textures.
-                    unsafe {
-                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                            texture,
-                            0,
-                            0,
-                            MTLOrigin { x: copy_x, y: copy_y, z: 0 },
-                            MTLSize { width: scratch.width(), height: scratch.height(), depth: 1 },
-                            &scratch,
-                            0,
-                            0,
-                            MTLOrigin { x: 0, y: 0, z: 0 },
-                        );
-                    }
-                    blit.endEncoding();
-                }
-                let kernel = self.ensure_gaussian_kernel(sigma);
-                // SAFETY: MPSImageGaussianBlur encodes onto valid Metal command buffer and textures.
-                unsafe {
-                    let cmd_ptr: *const ProtocolObject<dyn MTLCommandBuffer> = &*command_buffer;
-                    let src_ptr: *const ProtocolObject<dyn MTLTexture> = &*scratch;
-                    let dst_ptr: *const ProtocolObject<dyn MTLTexture> = &*blurred;
-                    let _: () = msg_send![
-                        kernel,
-                        encodeToCommandBuffer: cmd_ptr as *mut AnyObject,
-                        sourceTexture: src_ptr as *mut AnyObject,
-                        destinationTexture: dst_ptr as *mut AnyObject
-                    ];
-                }
-                command_encoder = new_command_encoder_for_texture(
-                    &command_buffer,
+                command_encoder = self.apply_backdrop_blur(
+                    blur,
                     texture,
                     viewport_size,
-                    None,
+                    &command_buffer,
+                    command_encoder,
                 )?;
-                let source_rect = [
-                    copy_x as f32,
-                    copy_y as f32,
-                    scratch.width() as f32,
-                    scratch.height() as f32,
-                ];
-                self.draw_backdrop_blur(
-                    &blur,
-                    source_rect,
-                    viewport_size,
-                    &blurred,
-                    &command_encoder,
-                );
             }
             match batch {
                 PrimitiveBatch::Shadows(range) => {
@@ -1085,10 +1019,99 @@ impl MetalRenderer {
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
         }
+        for blur in pending_blurs {
+            command_encoder = self.apply_backdrop_blur(
+                *blur,
+                texture,
+                viewport_size,
+                &command_buffer,
+                command_encoder,
+            )?;
+        }
 
         command_encoder.endEncoding();
 
         Ok(command_buffer)
+    }
+
+    pub(crate) fn apply_backdrop_blur(
+        &mut self,
+        blur: BackdropBlur,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        mut command_encoder: Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        let sigma = blur.blur_radius.0.max(1.0);
+        let padding = (sigma * 3.0).ceil() + 2.0;
+        let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+        let drawable_width = texture.width() as i64;
+        let drawable_height = texture.height() as i64;
+        let x0 = ((visible.origin.x.0 - padding).floor() as i64).max(0);
+        let y0 = ((visible.origin.y.0 - padding).floor() as i64).max(0);
+        let x1 = (((visible.origin.x.0 + visible.size.width.0) + padding).ceil() as i64)
+            .min(drawable_width);
+        let y1 = (((visible.origin.y.0 + visible.size.height.0) + padding).ceil() as i64)
+            .min(drawable_height);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(command_encoder);
+        }
+        command_encoder.endEncoding();
+        let (scratch, blurred) = self.ensure_backdrop_scratch(
+            (x1 - x0) as usize,
+            (y1 - y0) as usize,
+            drawable_width as usize,
+            drawable_height as usize,
+            texture.pixelFormat(),
+        )?;
+        let copy_x = x0.min(drawable_width - scratch.width() as i64).max(0) as usize;
+        let copy_y = y0.min(drawable_height - scratch.height() as i64).max(0) as usize;
+        if let Some(blit) = command_buffer.blitCommandEncoder() {
+            // SAFETY: copy region is clamped inside both source and destination textures.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                    texture,
+                    0,
+                    0,
+                    MTLOrigin { x: copy_x, y: copy_y, z: 0 },
+                    MTLSize { width: scratch.width(), height: scratch.height(), depth: 1 },
+                    &scratch,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                );
+            }
+            blit.endEncoding();
+        }
+        let kernel = self.ensure_gaussian_kernel(sigma);
+        // SAFETY: MPSImageGaussianBlur encodes onto valid Metal command buffer and textures.
+        unsafe {
+            let cmd_ptr: *const ProtocolObject<dyn MTLCommandBuffer> = command_buffer;
+            let src_ptr: *const ProtocolObject<dyn MTLTexture> = &*scratch;
+            let dst_ptr: *const ProtocolObject<dyn MTLTexture> = &*blurred;
+            let _: () = msg_send![
+                kernel,
+                encodeToCommandBuffer: cmd_ptr as *mut AnyObject,
+                sourceTexture: src_ptr as *mut AnyObject,
+                destinationTexture: dst_ptr as *mut AnyObject
+            ];
+        }
+        command_encoder =
+            new_command_encoder_for_texture(command_buffer, texture, viewport_size, None)?;
+        let source_rect = [
+            copy_x as f32,
+            copy_y as f32,
+            scratch.width() as f32,
+            scratch.height() as f32,
+        ];
+        self.draw_backdrop_blur(
+            &blur,
+            source_rect,
+            viewport_size,
+            &blurred,
+            &command_encoder,
+        );
+        Ok(command_encoder)
     }
 
     pub(crate) fn draw_paths_to_intermediate(

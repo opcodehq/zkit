@@ -440,6 +440,10 @@ struct PaintState {
     /// Whether rows are painted into the layer's scene, which the frame's is
     /// then swapped out for.
     swapped: bool,
+    /// Outer screen-space edge fade saved while capturing list rows.
+    saved_edge_fade: Option<crate::EdgeFade>,
+    /// Outer screen-space rounded clip saved while capturing list rows.
+    saved_rounded_clip: Option<(Bounds<Pixels>, Pixels)>,
     /// The frame's scene, swapped out for the layer's.
     scene: Scene,
     /// Where the rows' paint records begin in the frame, those carried
@@ -2526,6 +2530,8 @@ pub(crate) fn begin_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Gl
     let mut state = PaintState {
         background,
         swapped: background.is_some(),
+        saved_edge_fade: None,
+        saved_rounded_clip: None,
         scene: Scene::default(),
         records_start: window.paint_index(),
         recording: None,
@@ -2537,6 +2543,8 @@ pub(crate) fn begin_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Gl
         window
             .content_mask_stack
             .push(ContentMask { bounds: region });
+        state.saved_edge_fade = window.edge_fade.take();
+        state.saved_rounded_clip = window.rounded_clip.take();
         mem::swap(&mut window.next_frame.scene, &mut state.scene);
         state.recording = Some(cx.begin_recording_dependencies());
         state.reads_start = reads_len();
@@ -2780,6 +2788,8 @@ pub(crate) fn end_paint_rows(window: &mut Window, cx: &mut App, id: Option<&Glob
     };
     if paint.swapped {
         mem::swap(&mut window.next_frame.scene, &mut paint.scene);
+        window.edge_fade = paint.saved_edge_fade.take();
+        window.rounded_clip = paint.saved_rounded_clip.take();
         window.content_mask_stack.pop();
     }
     let rendered_rows: Vec<usize> = paint.spans.iter().map(|span| span.row).collect();
