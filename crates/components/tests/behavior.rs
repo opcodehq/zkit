@@ -43,7 +43,7 @@ fn press(cx: &mut VisualTestContext, keys: &str) {
 }
 
 fn redraw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.run_until_parked();
 }
 

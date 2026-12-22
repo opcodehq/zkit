@@ -132,6 +132,10 @@ pub(crate) fn part_tile_hashes(
             PaintOperation::StartLayer(_) => hasher.write_u8(1),
             PaintOperation::EndLayer => hasher.write_u8(2),
             PaintOperation::BackdropBlur(blur) => {
+                let visible = blur.bounds.intersect(&blur.content_mask.bounds);
+                if visible.size.width.0 > 0. && visible.size.height.0 > 0. {
+                    reach = Some(reach.map_or(visible, |reach| reach.union(&visible)));
+                }
                 hasher.write_u8(3);
                 hasher.write_u32(blur.native_material);
                 hash_f32(blur.blur_radius.0, &mut hasher);

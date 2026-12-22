@@ -394,11 +394,10 @@ pub(crate) fn draw_layered(
     let has_native_materials = overlay_blurs.iter().any(|blur| blur.native_material != 0);
     // Keep the Metal blur for non-native blurs so overlapping GPUI popovers
     // still blur earlier overlay content, while native materials supply their
-    // own AppKit background. Strip native materials before `finish()` so
-    // nested `fast::rounded_clip` child scenes never receive them either.
-    overlay
-        .backdrop_blurs
-        .retain(|blur| blur.native_material == 0);
+    // own AppKit background. Strip native materials from both `backdrop_blurs`
+    // and `paint_operations` before `finish()` so `rounded_clip_scene::compile`
+    // cannot reconstruct them into top-level or nested child scenes.
+    overlay.retain_backdrop_blurs(|blur| blur.native_material == 0);
     overlay.finish();
     let visible = !overlay.is_empty() || has_native_materials;
     let active = capture_input && visible;

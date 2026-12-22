@@ -20,8 +20,7 @@ use std::sync::OnceLock;
 use windows::Win32::{
     Foundation::HWND,
     Graphics::Dwm::{
-        DWM_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-        DwmSetWindowAttribute,
+        DWM_SYSTEMBACKDROP_TYPE, DWMSBT_AUTO, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute,
     },
 };
 

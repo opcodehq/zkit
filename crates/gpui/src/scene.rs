@@ -179,6 +179,17 @@ impl Scene {
         }
     }
 
+    /// Retains only backdrop blurs matching `predicate`, removing filtered
+    /// entries from both `backdrop_blurs` and `paint_operations` so `finish()`
+    /// cannot reconstruct them during rounded-clip compilation.
+    pub fn retain_backdrop_blurs(&mut self, mut predicate: impl FnMut(&BackdropBlur) -> bool) {
+        self.backdrop_blurs.retain(|blur| predicate(blur));
+        self.paint_operations.retain(|operation| match operation {
+            PaintOperation::BackdropBlur(blur) => predicate(blur),
+            _ => true,
+        });
+    }
+
     pub fn finish(&mut self) {
         crate::fast::scene::sort_in_drawing_order(self);
     }

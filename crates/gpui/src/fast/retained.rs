@@ -647,8 +647,6 @@ impl Window {
             && context.content_mask == self.content_mask()
             && context.text_style == self.text_style()
             && context.composition_surface == crate::fast::composition::input_surface(self)
-            && context.edge_fade == self.edge_fade
-            && context.rounded_clip == self.rounded_clip
     }
 
     /// Lays out the view last frame's record `previous` stands for as it was
@@ -1085,13 +1083,22 @@ impl Window {
         let record = &mut self.next_frame.retained.records[index];
         record.paint_range = recording.start..end;
         record.paint = PaintStatus::Painted { source: None };
-        // Prepaint can only predict the opacity paint applies (an ancestor's
-        // hover style depends on this frame's hit test): keep what was painted,
-        // so a reuse under another opacity is noticed by `reuse_retained_paint`.
+        // Prepaint can only predict the opacity, edge fade, and rounded clip
+        // paint applies (an ancestor's hover style or paint-time scope depends
+        // on this frame's paint): keep what was painted, so a reuse under
+        // another scope is noticed by `reuse_retained_paint` and `splice_paint`.
         let opacity = self.element_opacity;
+        let edge_fade = self.edge_fade;
+        let rounded_clip = self.rounded_clip;
         let record = &mut self.next_frame.retained.records[index];
-        if record.context.opacity.to_bits() != opacity.to_bits() {
-            Rc::make_mut(&mut record.context).opacity = opacity;
+        if record.context.opacity.to_bits() != opacity.to_bits()
+            || record.context.edge_fade != edge_fade
+            || record.context.rounded_clip != rounded_clip
+        {
+            let ctx = Rc::make_mut(&mut record.context);
+            ctx.opacity = opacity;
+            ctx.edge_fade = edge_fade;
+            ctx.rounded_clip = rounded_clip;
         }
         record.hover_dependencies = hovers;
         record.own_hovers = own.into();

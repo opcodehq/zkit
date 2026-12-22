@@ -1380,7 +1380,9 @@ impl WgpuRenderer {
                 .resources
                 .backdrop_frame
                 .as_ref()
-                .is_none_or(|(texture, _)| texture.size() != tex_size)
+                .is_none_or(|(texture, _)| {
+                    texture.size() != tex_size || texture.format() != format
+                })
             {
                 let texture = core.resources.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("copyable_backdrop_frame"),
@@ -3357,14 +3359,20 @@ impl WgpuHeadlessRenderer {
     fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
         self.ensure_render_target(size)?;
-        let view = self
+        let target = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?
-            .view
-            .clone();
-        self.core
-            .render_frame(scene, &view, size, false, wgpu::Color::BLACK)?;
+            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+        let view = target.view.clone();
+        let texture = target.texture.clone();
+        self.core.render_frame_with_surface(
+            scene,
+            &view,
+            Some(&texture),
+            size,
+            false,
+            wgpu::Color::BLACK,
+        )?;
         Ok(())
     }
 

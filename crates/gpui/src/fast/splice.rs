@@ -1127,15 +1127,20 @@ impl Window {
         hovers.extend_from_slice(&copied_hovers);
         hovers.extend_from_slice(gap_hovers);
         let record = &mut self.next_frame.retained.records[*index];
+        let paint_scope_changed = record.context.opacity.to_bits() != self.element_opacity.to_bits()
+            || record.context.edge_fade != self.edge_fade
+            || record.context.rounded_clip != self.rounded_clip;
         record.paint_range = start..end;
         record.paint = PaintStatus::Painted { source: None };
         record.hover_dependencies = hovers.into();
         self.retained_state.open_paints.pop();
         self.retained_state.subtree_stack.pop();
 
-        // As for a view drawn from last frame, a hover found changed only now
-        // builds it on the next frame.
-        if !(self.hovers_unchanged(&own_hovers) && self.hovers_unchanged(&copied_hovers)) {
+        // As for a view drawn from last frame, a hover or paint-time scope
+        // found changed only now builds it on the next frame.
+        if paint_scope_changed
+            || !(self.hovers_unchanged(&own_hovers) && self.hovers_unchanged(&copied_hovers))
+        {
             self.retained_state
                 .subtrees_dirty_next_frame
                 .extend(self.retained_state.subtree_stack.iter().cloned());
