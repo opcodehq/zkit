@@ -140,6 +140,7 @@ pub(crate) fn part_tile_hashes(
                 hasher.write_u32(blur.native_material);
                 hash_f32(blur.blur_radius.0, &mut hasher);
                 hash_bounds(&blur.bounds, &mut hasher);
+                hash_mask(&blur.content_mask, &blur.bounds, &mut hasher);
                 hash_corners(&blur.corner_radii, &mut hasher);
             }
             PaintOperation::FastRoundedClip(clip) => clip.hash(&mut hasher),

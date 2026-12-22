@@ -3700,6 +3700,10 @@ impl Window {
     }
 
     fn underline(&self, origin: Point<Pixels>, width: Pixels, style: &UnderlineStyle) -> Underline {
+        let logical_bounds = Bounds {
+            origin,
+            size: size(width, style.thickness),
+        };
         Underline {
             order: 0,
             pad: 0,
@@ -3708,7 +3712,7 @@ impl Window {
             color: style
                 .color
                 .unwrap_or_default()
-                .opacity(self.element_opacity()),
+                .opacity(self.element_opacity_for_bounds(&logical_bounds)),
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
         }
@@ -5064,7 +5068,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&bounds);
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
@@ -5100,7 +5104,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&bounds);
         let element_bounds = self.cover_bounds(bounds);
         let element_corner_radii = corner_radii.scale(scale_factor);
         for shadow in shadows {
@@ -5208,6 +5212,37 @@ impl Window {
         let result = self.with_content_mask(Some(ContentMask { bounds }), f);
         self.rounded_clip = previous;
         result
+    }
+
+    /// Effective opacity for a primitive occupying `bounds`: the active
+    /// uniform opacity times the [`EdgeFade`] ramp at the bounds' nearest
+    /// point to each active edge.
+    #[inline]
+    pub(crate) fn element_opacity_for_bounds(&self, bounds: &Bounds<Pixels>) -> f32 {
+        let opacity = self.element_opacity();
+        let Some(fade) = &self.edge_fade else {
+            return opacity;
+        };
+        let mut ramp: f32 = 1.0;
+        if fade.top {
+            ramp = ramp
+                .min(((bounds.top().0 - fade.bounds.top().0) / fade.top_band()).clamp(0.0, 1.0));
+        }
+        if fade.bottom {
+            ramp = ramp.min(
+                ((fade.bounds.bottom().0 - bounds.bottom().0) / fade.bottom_band()).clamp(0.0, 1.0),
+            );
+        }
+        if fade.left {
+            ramp = ramp
+                .min(((bounds.left().0 - fade.bounds.left().0) / fade.left_band()).clamp(0.0, 1.0));
+        }
+        if fade.right {
+            ramp = ramp.min(
+                ((fade.bounds.right().0 - bounds.right().0) / fade.right_band()).clamp(0.0, 1.0),
+            );
+        }
+        opacity * ramp * ramp
     }
 
     pub(crate) fn scaled_edge_fade(&self) -> crate::EdgeFadeParams {
@@ -5401,7 +5436,7 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let content_mask = self.content_mask();
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&path.bounds);
         path.content_mask = content_mask;
         let color: Background = color.into();
         path.color = color.opacity(opacity);
@@ -5439,11 +5474,15 @@ impl Window {
 
         let scale_factor = self.scale_factor();
         let height = style.thickness;
+        let logical_bounds = Bounds {
+            origin,
+            size: size(width, height),
+        };
         let bounds = Bounds {
             origin: origin.map(|c| ScaledPixels(round_to_device_pixel(c.0, scale_factor))),
             size: size(self.snap_stroke(width), self.snap_stroke(height)),
         };
-        let opacity = self.element_opacity();
+        let opacity = self.element_opacity_for_bounds(&logical_bounds);
 
         self.next_frame.scene.insert_primitive(Underline {
             order: 0,
