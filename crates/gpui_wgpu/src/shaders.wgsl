@@ -93,8 +93,8 @@ struct GammaParams {
 
 @group(0) @binding(0) var<uniform> globals: GlobalParams;
 @group(0) @binding(1) var<uniform> gamma_params: GammaParams;
-@group(1) @binding(1) var t_sprite: texture_2d<f32>;
-@group(1) @binding(2) var s_sprite: sampler;
+@group(2) @binding(0) var t_sprite: texture_2d<f32>;
+@group(2) @binding(1) var s_sprite: sampler;
 
 const M_PI_F: f32 = 3.1415926;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
@@ -516,7 +516,6 @@ fn gradient_color(background: Background, position: vec2<f32>, bounds: Bounds,
 
 // --- quads --- //
 
-// Mirrors gpui's EdgeFadeParams (device pixels; zero band = edge disabled).
 struct EdgeFadeParams {
     top_y: f32,
     bottom_y: f32,
@@ -534,8 +533,6 @@ struct EdgeFadeParams {
     clip_pad: f32,
 }
 
-// Per-pixel scoped edge fade — squared ramp, matching the CPU per-glyph
-// curve, all four edges. A zeroed struct is a no-op.
 fn edge_fade_alpha(position: vec2<f32>, fade: EdgeFadeParams) -> f32 {
     var ramp = 1.0;
     if (fade.band_top > 0.0) {
@@ -552,8 +549,6 @@ fn edge_fade_alpha(position: vec2<f32>, fade: EdgeFadeParams) -> f32 {
     }
     var alpha = ramp * ramp;
     if (fade.clip_right > fade.clip_left) {
-        // Rounded-rectangle clip: signed distance to the scope's edge, with
-        // a one-pixel antialiased transition.
         let half_size = vec2<f32>(fade.clip_right - fade.clip_left, fade.clip_bottom - fade.clip_top) * 0.5;
         let center = vec2<f32>(fade.clip_left, fade.clip_top) + half_size;
         let radius = min(fade.clip_radius, min(half_size.x, half_size.y));
@@ -575,7 +570,6 @@ struct Quad {
     border_widths: Edges,
     fade: EdgeFadeParams,
 }
-@group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
@@ -591,7 +585,7 @@ struct QuadVarying {
 @vertex
 fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let quad = b_quads[instance_id];
+    let quad = load_quad(instance_id);
 
     var out = QuadVarying();
     out.position = to_device_position(unit_vertex, quad.bounds);
@@ -611,25 +605,6 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     return out;
 }
 
-// Plain rectangular fills have no gradient, border, corner or edge fade.
-// Using a separate entry point lets drivers compile a small fragment shader
-// without a per-pixel instance-buffer read or the general quad control flow.
-@fragment
-fn fs_solid_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
-    }
-    return blend_color(input.background_solid, 1.0);
-}
-
-// The renderer selects this only for alpha-one fills whose geometry or
-// scissor is entirely inside the content mask. No destination read, clipping
-// calculation or premultiplication is necessary for these pixels.
-@fragment
-fn fs_opaque_solid_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    return input.background_solid;
-}
-
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // Alpha clip first, since we don't have `clip_distance`.
@@ -637,14 +612,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let quad = b_quads[input.quad_id];
+    let quad = load_quad(input.quad_id);
 
-    var background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
+    let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
         input.background_solid, input.background_color0, input.background_color1);
-    // Per-pixel scoped edge fade — applied to the fill HERE so every return
-    // path (including the fast paths) inherits it.
     let edge_fade = edge_fade_alpha(input.position.xy, quad.fade);
-    background_color.a *= edge_fade;
 
     let unrounded = quad.corner_radii.top_left == 0.0 &&
         quad.corner_radii.bottom_left == 0.0 &&
@@ -657,7 +629,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             quad.border_widths.right == 0.0 &&
             quad.border_widths.bottom == 0.0 &&
             unrounded) {
-        return blend_color(background_color, 1.0);
+        return blend_color(background_color, edge_fade);
     }
 
     let size = quad.bounds.size;
@@ -723,7 +695,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
     if (is_within_inner_straight_border && !is_near_rounded_corner) {
-        return blend_color(background_color, 1.0);
+        return blend_color(background_color, edge_fade);
     }
 
     // Signed distance of the point to the outside edge of the quad's border. It
@@ -962,7 +934,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                     saturate(antialias_threshold - inner_sdf));
     }
 
-    return blend_color(color, saturate(antialias_threshold - outer_sdf) * edge_fade_alpha(input.position.xy, quad.fade));
+    return blend_color(color, saturate(antialias_threshold - outer_sdf) * edge_fade);
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -1036,7 +1008,6 @@ struct Shadow {
     inset: u32,
     pad: u32, // align to 8 bytes
 }
-@group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
 
 struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
@@ -1049,7 +1020,7 @@ struct ShadowVarying {
 @vertex
 fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> ShadowVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    var shadow = b_shadows[instance_id];
+    var shadow = load_shadow(instance_id);
 
     var geometry: Bounds;
     if (shadow.inset != 0u) {
@@ -1077,7 +1048,7 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let shadow = b_shadows[input.shadow_id];
+    let shadow = load_shadow(input.shadow_id);
     let half_size = shadow.bounds.size / 2.0;
     let center = shadow.bounds.origin + half_size;
     let center_to_point = input.position.xy - center;
@@ -1128,7 +1099,7 @@ struct PathRasterizationVertex {
     bounds: Bounds,
 }
 
-@group(1) @binding(0) var<storage, read> b_path_vertices: array<PathRasterizationVertex>;
+
 
 struct PathRasterizationVarying {
     @builtin(position) position: vec4<f32>,
@@ -1140,7 +1111,7 @@ struct PathRasterizationVarying {
 
 @vertex
 fn vs_path_rasterization(@builtin(vertex_index) vertex_id: u32) -> PathRasterizationVarying {
-    let v = b_path_vertices[vertex_id];
+    let v = load_path_vertex(vertex_id);
 
     var out = PathRasterizationVarying();
     out.position = to_device_position_impl(v.xy_position);
@@ -1158,7 +1129,7 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
         return vec4<f32>(0.0);
     }
 
-    let v = b_path_vertices[input.vertex_id];
+    let v = load_path_vertex(input.vertex_id);
     let background = v.color;
     let bounds = v.bounds;
 
@@ -1188,7 +1159,7 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
 struct PathSprite {
     bounds: Bounds,
 }
-@group(1) @binding(0) var<storage, read> b_path_sprites: array<PathSprite>;
+
 
 struct PathVarying {
     @builtin(position) position: vec4<f32>,
@@ -1198,7 +1169,7 @@ struct PathVarying {
 @vertex
 fn vs_path(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PathVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let sprite = b_path_sprites[instance_id];
+    let sprite = load_path_sprite(instance_id);
     // Don't apply content mask because it was already accounted for when rasterizing the path.
     let device_position = to_device_position(unit_vertex, sprite.bounds);
     // For screen-space intermediate texture, convert screen position to texture coordinates
@@ -1229,7 +1200,7 @@ struct Underline {
     thickness: f32,
     wavy: u32,
 }
-@group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;
+
 
 struct UnderlineVarying {
     @builtin(position) position: vec4<f32>,
@@ -1242,7 +1213,7 @@ struct UnderlineVarying {
 @vertex
 fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> UnderlineVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let underline = b_underlines[instance_id];
+    let underline = load_underline(instance_id);
 
     var out = UnderlineVarying();
     out.position = to_device_position(unit_vertex, underline.bounds);
@@ -1262,7 +1233,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let underline = b_underlines[input.underline_id];
+    let underline = load_underline(input.underline_id);
     if (underline.wavy == 0u)
     {
         return blend_color(input.color, input.color.a);
@@ -1289,44 +1260,44 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
 struct MonochromeSprite {
     order: u32,
     pad: u32,
+    tile: AtlasTile,
     bounds: Bounds,
     content_mask: Bounds,
     color: Hsla,
-    tile: AtlasTile,
     transformation: TransformationMatrix,
     fade: EdgeFadeParams,
     blur: f32,
     pad2: f32,
 }
-@group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
+
 
 struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) sprite_id: u32,
     @location(3) clip_distances: vec4<f32>,
-    @location(4) @interpolate(flat) sprite_id: u32,
 }
 
 @vertex
 fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> MonoSpriteVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let sprite = b_mono_sprites[instance_id];
+    let sprite = load_mono_sprite(instance_id);
 
     var out = MonoSpriteVarying();
     out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
 
-    // A blurred sprite's quad is inflated by 3*sigma per side; map uv so the
-    // content keeps its size and the margin addresses past the tile — the
-    // fragment zeroes those taps. Tile pixels scale by tile/quad (SVGs
-    // rasterize oversampled), so with zero blur this is to_tile_position.
     let blur_pad = 3.0 * sprite.blur;
-    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
-    let quad_size = sprite.bounds.size;
-    let unpadded_size = max(quad_size - vec2<f32>(2.0 * blur_pad), vec2<f32>(1e-6));
-    let tile_size = vec2<f32>(sprite.tile.bounds.size);
-    let tile_px = (unit_vertex * quad_size - vec2<f32>(blur_pad)) * (tile_size / unpadded_size);
-    out.tile_position = (vec2<f32>(sprite.tile.bounds.origin) + tile_px) / atlas_size;
+    if (blur_pad > 0.0) {
+        let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+        let quad_size = sprite.bounds.size;
+        let unpadded_size = max(quad_size - vec2<f32>(2.0 * blur_pad), vec2<f32>(1e-6));
+        let tile_size = vec2<f32>(sprite.tile.bounds.size);
+        let tile_px = (unit_vertex * quad_size - vec2<f32>(blur_pad)) * (tile_size / unpadded_size);
+        out.tile_position = (vec2<f32>(sprite.tile.bounds.origin) + tile_px) / atlas_size;
+    } else {
+        out.tile_position = to_tile_position(unit_vertex, sprite.tile);
+    }
     out.color = hsla_to_rgba(sprite.color);
     out.sprite_id = instance_id;
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
@@ -1335,12 +1306,9 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sprite = b_mono_sprites[input.sprite_id];
+    let sprite = load_mono_sprite(input.sprite_id);
     var sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
     if (sprite.blur > 0.0) {
-        // Gaussian taps around the texel; taps outside the tile read as
-        // transparent, in-tile taps clamp half a texel in so linear
-        // filtering never bleeds a neighboring glyph.
         let sigma = sprite.blur;
         let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
         let texel = vec2<f32>(1.0) / atlas_size;
@@ -1405,6 +1373,7 @@ fn image_mask_alpha(position: vec2<f32>, mask: ImageAlphaMaskParams) -> f32 {
 struct PolychromeSprite {
     order: u32,
     pad: u32,
+    tile: AtlasTile,
     grayscale: u32,
     opacity: f32,
     bounds: Bounds,
@@ -1412,9 +1381,8 @@ struct PolychromeSprite {
     corner_radii: Corners,
     fade: EdgeFadeParams,
     alpha_mask: ImageAlphaMaskParams,
-    tile: AtlasTile,
 }
-@group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
+
 
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
@@ -1426,7 +1394,7 @@ struct PolySpriteVarying {
 @vertex
 fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PolySpriteVarying {
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let sprite = b_poly_sprites[instance_id];
+    let sprite = load_poly_sprite(instance_id);
 
     var out = PolySpriteVarying();
     out.position = to_device_position(unit_vertex, sprite.bounds);
@@ -1444,7 +1412,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let sprite = b_poly_sprites[input.sprite_id];
+    let sprite = load_poly_sprite(input.sprite_id);
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     var color = sample;
@@ -1506,19 +1474,8 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
     return ycbcr_to_RGB * y_cb_cr;
 }
 
-// ---------------------------------------------------------------------------
-// Backdrop blur (Linux/wgpu port of the macOS Metal frosted-glass path).
-//
-// The renderer breaks its render pass at each blur's draw order, copies the
-// padded region out of the surface into a scratch texture, runs the two
-// separable passes below at a downsampled scale, and composites the result
-// back over the blur's rounded bounds before the pass continues.
-// ---------------------------------------------------------------------------
+// --- backdrop blur --- //
 
-/// Uniform for the two separable blur passes (group 1). `sigma` and `stride`
-/// are expressed in SOURCE texels: the horizontal pass reads the full-res
-/// snapshot with stride = downsample factor (blurring the downsampled image),
-/// the vertical pass reads the half-product with stride 1.
 struct BlurPassParams {
     direction: vec2<f32>,
     sigma: f32,
@@ -1539,7 +1496,6 @@ struct BlurPassVarying {
 
 @vertex
 fn vs_blur_pass(@builtin(vertex_index) vertex_id: u32) -> BlurPassVarying {
-    // Fullscreen triangle-strip quad over the (downsampled) target.
     let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
     var out = BlurPassVarying();
     out.position = vec4<f32>(unit_vertex * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
@@ -1551,24 +1507,14 @@ fn vs_blur_pass(@builtin(vertex_index) vertex_id: u32) -> BlurPassVarying {
 fn fs_blur_pass(input: BlurPassVarying) -> @location(0) vec4<f32> {
     let params = b_blur_pass;
     let sigma = max(params.sigma, 0.5);
-    // The gaussian only reaches ~3σ beyond a sampled pixel.
     let radius = i32(ceil(sigma * 3.0));
     let step = params.direction * params.stride * params.source_texel_size;
 
     var sum = vec4<f32>(0.0);
     var total_weight = 0.0;
-    // The snapshot is sampled with clamp-to-edge, matching the Metal path
-    // (the copy window fills the whole texture with real content, so edges
-    // only clamp where the region itself clamps against the drawable).
     let base = input.uv;
-    // The kernel depends only on sigma, not on the pixel. Normalized weights
-    // are prepared once on the CPU and shared by both separable passes.
     if (radius <= 128) {
         if (params.stride == 1.0) {
-            // At unit stride, adjacent taps can share one linear-filtered
-            // texture sample. This is the same weighted sum, including at
-            // clamp-to-edge boundaries. The downsampled first pass keeps its
-            // original tap positions because its samples are farther apart.
             sum = textureSampleLevel(t_blur_source, s_blur_source, base, 0.0) * b_blur_pass.weights[0].x;
             for (var k = 1; k <= radius; k += 2) {
                 let first = u32(k);
@@ -1589,7 +1535,6 @@ fn fs_blur_pass(input: BlurPassVarying) -> @location(0) vec4<f32> {
         }
         return sum;
     }
-    // Preserve arbitrarily large requested radii without a truncated kernel.
     for (var k = -radius; k <= radius; k++) {
         let weight = exp(-f32(k) * f32(k) / (2.0 * sigma * sigma));
         sum += textureSampleLevel(t_blur_source, s_blur_source, base + f32(k) * step, 0.0) * weight;
@@ -1598,8 +1543,6 @@ fn fs_blur_pass(input: BlurPassVarying) -> @location(0) vec4<f32> {
     return sum / total_weight;
 }
 
-/// Uniform for the composite pass (group 1): where the blurred snapshot is
-/// painted back and which sub-window of the drawable it holds.
 struct BackdropBlurParams {
     bounds: Bounds,
     corner_radii: Corners,
@@ -1631,9 +1574,6 @@ fn vs_backdrop_blur(@builtin(vertex_index) vertex_id: u32) -> BackdropBlurVaryin
 
 @fragment
 fn fs_backdrop_blur(input: BackdropBlurVarying) -> @location(0) vec4<f32> {
-    // Blending is disabled on this pipeline — the blur REPLACES the region —
-    // so fragments outside the rounded bounds (or the content mask) must
-    // discard, never return 0.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         discard;
     }
@@ -1642,9 +1582,6 @@ fn fs_backdrop_blur(input: BackdropBlurVarying) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // The blurred texture covers only `source_rect` (x, y, w, h) of the
-    // drawable, downsampled by a constant factor — normalized UVs map over
-    // it regardless of that factor.
     let uv = (input.device_position - params.source_rect.xy) / params.source_rect.zw;
     return textureSampleLevel(t_backdrop_blurred, s_backdrop_blurred, uv, 0.0);
 }

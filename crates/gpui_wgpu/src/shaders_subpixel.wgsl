@@ -3,13 +3,12 @@
 struct SubpixelSprite {
     order: u32,
     pad: u32,
+    tile: AtlasTile,
     bounds: Bounds,
     content_mask: Bounds,
     color: Hsla,
-    tile: AtlasTile,
     transformation: TransformationMatrix,
     fade: EdgeFadeParams,
-    // Unused here; keeps the layout identical to MonochromeSprite.
     blur: f32,
     pad2: f32,
 }
@@ -19,8 +18,8 @@ struct SubpixelSpriteOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) sprite_id: u32,
     @location(3) clip_distances: vec4<f32>,
-    @location(4) @interpolate(flat) sprite_id: u32,
 }
 
 struct SubpixelSpriteFragmentOutput {
@@ -44,6 +43,7 @@ fn vs_subpixel_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_i
 
 @fragment
 fn fs_subpixel_sprite(input: SubpixelSpriteOutput) -> SubpixelSpriteFragmentOutput {
+    let sprite = b_subpixel_sprites[input.sprite_id];
     var sample = textureSample(t_sprite, s_sprite, input.tile_position).rgb;
     if (gamma_params.is_bgr != 0u) {
         sample = sample.bgr;
@@ -55,8 +55,9 @@ fn fs_subpixel_sprite(input: SubpixelSpriteOutput) -> SubpixelSpriteFragmentOutp
         return SubpixelSpriteFragmentOutput(vec4<f32>(0.0), vec4<f32>(0.0));
     }
 
+    let fade = edge_fade_alpha(input.position.xy, sprite.fade);
     var out = SubpixelSpriteFragmentOutput();
     out.foreground = vec4<f32>(input.color.rgb, 1.0);
-    out.alpha = vec4<f32>(input.color.a * alpha_corrected * edge_fade_alpha(input.position.xy, b_subpixel_sprites[input.sprite_id].fade), 1.0);
+    out.alpha = vec4<f32>(input.color.a * fade * alpha_corrected, 1.0);
     return out;
 }

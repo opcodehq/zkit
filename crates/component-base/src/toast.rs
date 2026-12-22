@@ -789,7 +789,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| Harness {
             state: ToastStackState::default(),
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |view, _| {
             assert_eq!(
                 view.state
@@ -821,28 +821,28 @@ mod tests {
             state: ToastStackState::default(),
             focus: cx.focus_handle().tab_stop(true),
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |view, _| assert!(view.state.is_expanded()));
 
         cx.simulate_mouse_move(point(px(400.), px(400.)), None, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |view, _| assert!(!view.state.is_expanded()));
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |view, _| assert!(view.state.is_expanded()));
 
         cx.simulate_mouse_move(point(px(400.), px(400.)), None, gpui::Modifiers::default());
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         view.read_with(cx, |view, _| assert!(!view.state.is_expanded()));
 
         let focus = view.read_with(cx, |view, _| view.focus.clone());
         cx.update(|window, cx| {
             focus.focus(window, cx);
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         view.read_with(cx, |view, _| assert!(view.state.is_expanded()));
     }
@@ -875,8 +875,8 @@ mod tests {
             show_second: false,
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
         });
         let initial_y = cx.debug_bounds("first-toast").unwrap().origin.y;
 
@@ -889,13 +889,13 @@ mod tests {
         assert_eq!(first_reflow_y, initial_y);
 
         cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let middle_y = cx.debug_bounds("first-toast").unwrap().origin.y;
         assert!(middle_y > initial_y);
         assert!(middle_y < initial_y + px(14.));
 
         cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(
             cx.debug_bounds("first-toast").unwrap().origin.y,
             initial_y + px(14.)
@@ -940,11 +940,11 @@ mod tests {
             show_second: false,
         });
         cx.update(|window, cx| {
-            window.draw(cx).clear();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
         });
         cx.executor().advance_clock(ToastMotion::sonner().duration);
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let initial_y = cx.debug_bounds("bottom-first-toast").unwrap().origin.y;
 
         view.update(cx, |view, cx| {
@@ -958,7 +958,7 @@ mod tests {
         );
 
         cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let middle_y = cx.debug_bounds("bottom-first-toast").unwrap().origin.y;
         assert!(middle_y < initial_y);
         assert!(
@@ -967,7 +967,7 @@ mod tests {
         );
 
         cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(
             cx.debug_bounds("bottom-first-toast").unwrap().origin.y,
             initial_y - px(14.)

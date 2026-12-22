@@ -682,8 +682,8 @@ fn run_example() {
         zkit_components::init(cx);
         Theme::dark(Accent::Indigo).install(cx);
         cx.bind_keys([
-            KeyBinding::new("secondary-q", Quit, None),
-            KeyBinding::new("secondary-b", ToggleSidebar, None),
+            KeyBinding::load("secondary-q", Quit, None, cx),
+            KeyBinding::load("secondary-b", ToggleSidebar, None, cx),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 

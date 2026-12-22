@@ -18,7 +18,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SelectDown, Some(CONTEXT)),
         KeyBinding::new("enter", Confirm { secondary: false }, Some(CONTEXT)),
         KeyBinding::new(
-            "secondary-enter",
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
             Confirm { secondary: true },
             Some(CONTEXT),
         ),
@@ -319,7 +323,7 @@ mod tests {
         let (state, cx) = cx.add_window_view(move |_, cx| SelectHarness::new(disabled, cx));
         cx.update(|window, cx| {
             state.focus_handle(cx).focus(window, cx);
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         (cx, state)
     }

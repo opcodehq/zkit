@@ -19,7 +19,11 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("down", SelectDown, Some(CONTEXT)),
         KeyBinding::new("enter", Confirm { secondary: false }, Some(CONTEXT)),
         KeyBinding::new(
-            "secondary-enter",
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
             Confirm { secondary: true },
             Some(CONTEXT),
         ),
@@ -208,7 +212,7 @@ mod tests {
         cx.update(|window, cx| {
             let content_focus = state.read(cx).content_focus.clone();
             content_focus.focus(window, cx);
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         (cx, state)
     }

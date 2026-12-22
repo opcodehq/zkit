@@ -36,7 +36,7 @@ fn texture_preserves_descendant_activation_and_layout(cx: &mut TestAppContext) {
         let clicks = clicks.clone();
         move |_, _| Harness { clicks }
     });
-    cx.update(|window, cx| window.draw(cx).clear());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx
         .debug_bounds("control")
         .expect("textured surface child laid out");

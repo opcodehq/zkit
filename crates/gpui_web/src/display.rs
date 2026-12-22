@@ -68,6 +68,10 @@ impl PlatformDisplay for WebDisplay {
         Ok(self.uuid)
     }
 
+    fn refresh_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         let size = self.screen_size();
         Bounds {

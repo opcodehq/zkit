@@ -19,7 +19,7 @@ use std::{
 ///
 /// This will create actions with names like `editor::MoveUp`, `editor::MoveDown`, etc.
 ///
-/// The namespace argument `editor` can also be omitted, though it is required for Zkit actions.
+/// The namespace argument `editor` can also be omitted, though it is required for Zed actions.
 #[macro_export]
 macro_rules! actions {
     ($namespace:path, [ $( $(#[$attr:meta])* $name:ident),* $(,)? ]) => {
@@ -67,11 +67,11 @@ macro_rules! actions {
 ///
 /// The derive macro for `Action` requires that the type implement `Clone` and `PartialEq`. It also
 /// requires `serde::Deserialize` and `schemars::JsonSchema` unless `#[action(no_json)]` is
-/// specified. In Zkit these trait impls are used to load keymaps from JSON.
+/// specified. In Zed these trait impls are used to load keymaps from JSON.
 ///
 /// Multiple arguments separated by commas may be specified in `#[action(...)]`:
 ///
-/// - `namespace = some_namespace` sets the namespace. In Zkit this is required.
+/// - `namespace = some_namespace` sets the namespace. In Zed this is required.
 ///
 /// - `name = "ActionName"` overrides the action's name. This must not contain `::`.
 ///
@@ -83,11 +83,11 @@ macro_rules! actions {
 ///
 /// - `deprecated_aliases = ["editor::SomeAction"]` specifies deprecated old names for the action.
 ///   These action names should *not* correspond to any actions that are registered. These old names
-///   can then still be used to refer to invoke this action. In Zkit, the keymap JSON schema will
+///   can then still be used to refer to invoke this action. In Zed, the keymap JSON schema will
 ///   accept these old names and provide warnings.
 ///
 /// - `deprecated = "Message about why this action is deprecation"` specifies a deprecation message.
-///   In Zkit, the keymap JSON schema will cause this to be displayed as a warning.
+///   In Zed, the keymap JSON schema will cause this to be displayed as a warning.
 ///
 /// # Manual Implementation
 ///
@@ -144,7 +144,7 @@ pub trait Action: Any + Send {
     }
 
     /// A list of alternate, deprecated names for this action. These names can still be used to
-    /// invoke the action. In Zkit, the keymap JSON schema will accept these old names and provide
+    /// invoke the action. In Zed, the keymap JSON schema will accept these old names and provide
     /// warnings.
     fn deprecated_aliases() -> &'static [&'static str]
     where
@@ -153,7 +153,7 @@ pub trait Action: Any + Send {
         &[]
     }
 
-    /// Returns the deprecation message for this action, if any. In Zkit, the keymap JSON schema will
+    /// Returns the deprecation message for this action, if any. In Zed, the keymap JSON schema will
     /// cause this to be displayed as a warning.
     fn deprecation_message() -> Option<&'static str>
     where
@@ -187,20 +187,20 @@ impl dyn Action {
     }
 }
 
-/// Error type for `Keystroke::parse`. This is used instead of `anyhow::Error` so that Zkit can use
+/// Error type for `Keystroke::parse`. This is used instead of `anyhow::Error` so that Zed can use
 /// markdown to display it.
 #[derive(Debug)]
 pub enum ActionBuildError {
     /// Indicates that an action with this name has not been registered.
     NotFound {
         /// Name of the action that was not found.
-        name: String,
+        name: Box<str>,
     },
     /// Indicates that an error occurred while building the action, typically a JSON deserialization
     /// error.
     BuildError {
         /// Name of the action that was attempting to be built.
-        name: String,
+        name: Box<str>,
         /// Error that occurred while building the action.
         error: anyhow::Error,
     },
@@ -356,13 +356,11 @@ impl ActionRegistry {
         let build_action = self
             .by_name
             .get(name)
-            .ok_or_else(|| ActionBuildError::NotFound {
-                name: name.to_owned(),
-            })?
+            .ok_or_else(|| ActionBuildError::NotFound { name: name.into() })?
             .build;
         (build_action)(params.unwrap_or_else(|| json!({}))).map_err(|e| {
             ActionBuildError::BuildError {
-                name: name.to_owned(),
+                name: name.into(),
                 error: e,
             }
         })
@@ -428,7 +426,7 @@ mod no_action {
     use serde::Deserialize;
 
     actions!(
-        zkit,
+        zed,
         [
             /// Action with special handling which unbinds the keybinding this is associated with,
             /// if it is the highest precedence match.
@@ -441,9 +439,9 @@ mod no_action {
     ///
     /// In keymap JSON this is written as:
     ///
-    /// `["zkit::Unbind", "editor::NewLine"]`
+    /// `["zed::Unbind", "editor::NewLine"]`
     #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, gpui::Action)]
-    #[action(namespace = zkit)]
+    #[action(namespace = zed)]
     pub struct Unbind(pub gpui::SharedString);
 
     /// Returns whether or not this action represents a removed key binding.

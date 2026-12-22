@@ -5,10 +5,11 @@ use crate::window::WebWindow;
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle, DummyKeyboardMapper,
-    ForegroundExecutor, Keymap, Menu, MenuItem, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Task,
-    ThermalState, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardReadError,
+    CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, OperatingSystem,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformInfo, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_wgpu::WgpuContext;
 use std::{
@@ -40,6 +41,9 @@ pub struct WebPlatform {
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
     wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
+    prepared_surface:
+        Rc<RefCell<Option<(web_sys::HtmlCanvasElement, gpui_wgpu::wgpu::Surface<'static>)>>>,
+    backend: gpui_wgpu::WebBackendPreference,
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
@@ -48,7 +52,7 @@ pub struct WebPlatform {
 #[derive(Default)]
 struct WebPlatformCallbacks {
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
-    quit: Option<Box<dyn FnMut()>>,
+    quit: Option<Box<dyn FnMut() -> bool>>,
     reopen: Option<Box<dyn FnMut()>>,
     app_menu_action: Option<Box<dyn FnMut(&dyn Action)>>,
     will_open_app_menu: Option<Box<dyn FnMut()>>,
@@ -59,6 +63,13 @@ struct WebPlatformCallbacks {
 
 impl WebPlatform {
     pub fn new(allow_multi_threading: bool) -> Self {
+        Self::new_with_backend(allow_multi_threading, gpui_wgpu::WebBackendPreference::Auto)
+    }
+
+    pub fn new_with_backend(
+        allow_multi_threading: bool,
+        backend: gpui_wgpu::WebBackendPreference,
+    ) -> Self {
         let browser_window =
             web_sys::window().expect("must be running in a browser window context");
         let dispatcher = Arc::new(WebDispatcher::new(
@@ -98,6 +109,8 @@ impl WebPlatform {
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             wgpu_context: Rc::new(RefCell::new(None)),
+            prepared_surface: Rc::new(RefCell::new(None)),
+            backend,
             cursor_visible,
             last_cursor_css,
             _cursor_restore_listeners: cursor_restore_listeners,
@@ -120,11 +133,24 @@ impl Platform for WebPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
         let wgpu_context = self.wgpu_context.clone();
+        let prepared_surface = self.prepared_surface.clone();
+        let browser_window = self.browser_window.clone();
+        let backend = self.backend;
         wasm_bindgen_futures::spawn_local(async move {
-            match WgpuContext::new_web().await {
-                Ok(context) => {
+            let canvas = browser_window
+                .document()
+                .and_then(|doc| doc.create_element("canvas").ok())
+                .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+            let Some(canvas) = canvas else {
+                log::error!("Failed to create probe canvas for WebGPU context");
+                on_finish_launching();
+                return;
+            };
+            match WgpuContext::new_web(&canvas, backend).await {
+                Ok(prepared) => {
                     log::info!("WebGPU context initialized successfully");
-                    *wgpu_context.borrow_mut() = Some(context);
+                    *wgpu_context.borrow_mut() = Some(prepared.context);
+                    *prepared_surface.borrow_mut() = Some((canvas, prepared.surface));
                     on_finish_launching();
                 }
                 Err(err) => {
@@ -135,11 +161,44 @@ impl Platform for WebPlatform {
         });
     }
 
+    fn platform_info(&self) -> PlatformInfo {
+        let os = self
+            .browser_window
+            .navigator()
+            .user_agent()
+            .ok()
+            .map(|ua| {
+                let ua = ua.to_ascii_lowercase();
+                if ua.contains("mac os") || ua.contains("macintosh") {
+                    OperatingSystem::Mac
+                } else if ua.contains("windows") {
+                    OperatingSystem::Windows
+                } else if ua.contains("linux") {
+                    OperatingSystem::Linux
+                } else {
+                    OperatingSystem::Unknown
+                }
+            })
+            .unwrap_or(OperatingSystem::Unknown);
+        PlatformInfo {
+            os,
+            target: PlatformTarget::Web,
+        }
+    }
+
     fn quit(&self) {
         log::warn!("WebPlatform::quit called, but quitting is not supported in the browser .");
     }
 
-    fn restart(&self, _binary_path: Option<PathBuf>) {}
+    fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
+
+    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
+
+    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
+
+    fn prevent_idle_sleep(&self, _reason: &str) -> Task<Result<ActivityGuard>> {
+        Task::ready(Ok(ActivityGuard::new(|| {})))
+    }
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
@@ -177,7 +236,14 @@ impl Platform for WebPlatform {
             anyhow::anyhow!("WebGPU context not initialized. Was Platform::run() called?")
         })?;
 
-        let window = WebWindow::new(handle, params, context, self.browser_window.clone())?;
+        let prepared_surface = self.prepared_surface.borrow_mut().take();
+        let window = WebWindow::new(
+            handle,
+            params,
+            context,
+            prepared_surface,
+            self.browser_window.clone(),
+        )?;
         *self.active_window.borrow_mut() = Some(handle);
         Ok(Box::new(window))
     }
@@ -244,7 +310,7 @@ impl Platform for WebPlatform {
 
     fn open_with_system(&self, _path: &Path) {}
 
-    fn on_quit(&self, callback: Box<dyn FnMut()>) {
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.callbacks.borrow_mut().quit = Some(callback);
     }
 
@@ -342,7 +408,7 @@ impl Platform for WebPlatform {
         None
     }
 
-    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>>> {
+    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
         // Start the browser request inside the gesture, before spawning the
         // waiter. Missing APIs and synchronous throws follow the error path too.
         let request = (|| {
@@ -355,14 +421,14 @@ impl Platform for WebPlatform {
             read.call0(&clipboard)?.dyn_into::<js_sys::Promise>()
         })();
         let Ok(request) = request else {
-            return Task::ready(Err(anyhow::anyhow!("Clipboard text is unavailable")));
+            return Task::ready(Err(ClipboardReadError::Unavailable));
         };
         self.foreground_executor.spawn(async move {
             let text = wasm_bindgen_futures::JsFuture::from(request)
                 .await
-                .ok()
-                .and_then(|value| value.as_string())
-                .ok_or_else(|| anyhow::anyhow!("Clipboard text could not be read"))?;
+                .map_err(|err| ClipboardReadError::Denied(format!("{err:?}")))?
+                .as_string()
+                .ok_or(ClipboardReadError::Unavailable)?;
             Ok((!text.is_empty()).then(|| ClipboardItem::new_string(text)))
         })
     }

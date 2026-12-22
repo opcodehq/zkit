@@ -8,7 +8,7 @@ use gpui::{
     Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
     ResizeEdge, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowControls, WindowDecorations, WindowParams, px,
+    WindowControlArea, WindowControls, WindowDecorations, WindowParams, WindowVisibility, px,
 };
 use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use wasm_bindgen::prelude::*;
@@ -76,17 +76,24 @@ impl WebWindow {
         handle: AnyWindowHandle,
         _params: WindowParams,
         context: &WgpuContext,
+        prepared_surface: Option<(web_sys::HtmlCanvasElement, gpui_wgpu::wgpu::Surface<'static>)>,
         browser_window: web_sys::Window,
     ) -> anyhow::Result<Self> {
         let document = browser_window
             .document()
             .ok_or_else(|| anyhow::anyhow!("No `document` found on window"))?;
 
-        let canvas: web_sys::HtmlCanvasElement = document
-            .create_element("canvas")
-            .map_err(|e| anyhow::anyhow!("Failed to create canvas element: {e:?}"))?
-            .dyn_into()
-            .map_err(|e| anyhow::anyhow!("Created element is not a canvas: {e:?}"))?;
+        let (canvas, surface) = match prepared_surface {
+            Some((canvas, surface)) => (canvas, Some(surface)),
+            None => {
+                let canvas: web_sys::HtmlCanvasElement = document
+                    .create_element("canvas")
+                    .map_err(|e| anyhow::anyhow!("Failed to create canvas element: {e:?}"))?
+                    .dyn_into()
+                    .map_err(|e| anyhow::anyhow!("Created element is not a canvas: {e:?}"))?;
+                (canvas, None)
+            }
+        };
 
         let dpr = browser_window.device_pixel_ratio() as f32;
         let max_texture_dimension = context.device.limits().max_texture_dimension_2d;
@@ -144,7 +151,10 @@ impl WebWindow {
             preferred_present_mode: None,
         };
 
-        let renderer = WgpuRenderer::new_from_canvas(context, &canvas, renderer_config)?;
+        let renderer = match surface {
+            Some(surface) => WgpuRenderer::new_from_surface(context, surface, renderer_config)?,
+            None => WgpuRenderer::new_from_canvas(context, &canvas, renderer_config)?,
+        };
 
         let display: Rc<dyn PlatformDisplay> = Rc::new(WebDisplay::new(browser_window.clone()));
 
@@ -314,6 +324,7 @@ impl WebWindowInner {
                     callback(RequestFrameOptions {
                         require_presentation: true,
                         force_render: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -723,8 +734,16 @@ impl PlatformWindow for WebWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        Some(self.inner.state.borrow().renderer.gpu_specs())
+        self.inner.state.borrow().renderer.gpu_specs()
     }
+
+    fn visibility(&self) -> WindowVisibility {
+        WindowVisibility::Visible
+    }
+
+    fn on_visibility_change(&self, _callback: Box<dyn FnMut(WindowVisibility)>) {}
+
+    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 

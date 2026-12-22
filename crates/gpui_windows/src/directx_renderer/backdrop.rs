@@ -230,7 +230,7 @@ impl BackdropResources {
 }
 
 impl DirectXRenderer {
-    pub(super) fn draw_backdrop_blur(&mut self, blur: &BackdropBlur) -> Result<()> {
+    pub(crate) fn draw_backdrop_blur(&mut self, blur: &BackdropBlur) -> Result<()> {
         if !blur.blur_radius.0.is_finite()
             || !valid_bounds(blur.bounds)
             || !valid_bounds(blur.content_mask.bounds)
@@ -388,7 +388,10 @@ impl DirectXRenderer {
         })();
         unsafe {
             context.PSSetShaderResources(0, Some(&[None]));
-            context.VSSetConstantBuffers(1, Some(&[None]));
+            context.VSSetConstantBuffers(
+                1,
+                Some(slice::from_ref(&self.globals.batch_params_buffer)),
+            );
             context.PSSetConstantBuffers(1, Some(&[None]));
             context.PSSetSamplers(0, Some(&[None]));
             context.VSSetShader(None, None);

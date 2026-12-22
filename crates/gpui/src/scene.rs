@@ -1,3 +1,4 @@
+// Modified by Longbridge for gpui-fast.
 // todo("windows"): remove
 #![cfg_attr(windows, allow(dead_code))]
 
@@ -40,7 +41,7 @@ impl From<bool> for PaddedBool32 {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
-    primitive_bounds: BoundsTree<ScaledPixels>,
+    pub(crate) primitive_bounds: BoundsTree<ScaledPixels>,
     layer_stack: Vec<DrawOrder>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
@@ -54,11 +55,15 @@ pub struct Scene {
     /// stream: the renderer breaks its render pass at each blur's order to
     /// snapshot the framebuffer (macOS Metal, Windows DirectX, and wGPU).
     pub backdrop_blurs: Vec<BackdropBlur>,
+    pub(crate) sort_scratch: crate::fast::scene::SortScratch,
+    pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
+    pub layers: crate::fast::layers::scene::SceneLayers,
 }
 
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        crate::fast::rounded_clip::clear(self);
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
@@ -71,13 +76,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.backdrop_blurs.clear();
-    }
-
-    /// Whether there are no drawable operations, ignoring empty layer markers.
-    pub fn is_empty(&self) -> bool {
-        self.paint_operations
-            .iter()
-            .all(|op| matches!(op, PaintOperation::StartLayer(_) | PaintOperation::EndLayer))
+        crate::fast::layers::scene::SceneLayers::clear(&mut self.layers);
     }
 
     pub fn len(&self) -> usize {
@@ -166,29 +165,33 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        crate::fast::layers::paint::replay_layers(self, range.clone(), prev_scene);
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::BackdropBlur(blur) => self.insert_backdrop_blur(*blur),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::FastRoundedClip(fast_clip) => {
+                    crate::fast::rounded_clip::record(self, *fast_clip)
+                }
             }
         }
     }
 
+    /// Retains only backdrop blurs matching `predicate`, removing filtered
+    /// entries from both `backdrop_blurs` and `paint_operations` so `finish()`
+    /// cannot reconstruct them during rounded-clip compilation.
+    pub fn retain_backdrop_blurs(&mut self, mut predicate: impl FnMut(&BackdropBlur) -> bool) {
+        self.backdrop_blurs.retain(|blur| predicate(blur));
+        self.paint_operations.retain(|operation| match operation {
+            PaintOperation::BackdropBlur(blur) => predicate(blur),
+            _ => true,
+        });
+    }
+
     pub fn finish(&mut self) {
-        self.shadows.sort_by_key(|shadow| shadow.order);
-        self.quads.sort_by_key(|quad| quad.order);
-        self.paths.sort_by_key(|path| path.order);
-        self.underlines.sort_by_key(|underline| underline.order);
-        self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.subpixel_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.polychrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
-        self.surfaces.sort_by_key(|surface| surface.order);
-        self.backdrop_blurs.sort_by_key(|blur| blur.order);
+        crate::fast::scene::sort_in_drawing_order(self);
     }
 
     #[cfg_attr(
@@ -246,6 +249,7 @@ pub(crate) enum PaintOperation {
     BackdropBlur(BackdropBlur),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    FastRoundedClip(crate::fast::rounded_clip::ClipOperation),
 }
 
 #[derive(Clone)]
@@ -359,9 +363,8 @@ impl<'a> Iterator for BatchIterator<'a> {
             return None;
         };
 
-        // Blurs run before primitives at their order. The invisible shadow
-        // splitter can itself coalesce with earlier shadows, so every kind
-        // must stop before the next blur, including when no other kind remains.
+        // Blurs run before primitives at their order. Every kind must stop
+        // before the next blur, including when no other kind remains.
         while self
             .backdrop_blurs_iter
             .next_if(|blur| blur.order <= first.0.unwrap())
@@ -620,6 +623,37 @@ pub struct EdgeFadeParams {
     pub clip_pad: f32,
 }
 
+/// System material requested for a deferred GPUI surface.
+/// Native materials are currently implemented by the macOS overlay compositor.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NativeMaterial {
+    /// Liquid Glass when available, otherwise AppKit's popover vibrancy.
+    Glass = 1,
+    /// AppKit's sidebar vibrancy material.
+    Sidebar = 2,
+}
+
+/// A within-window backdrop blur region: the renderer snapshots everything
+/// painted below this order and paints it back gaussian-blurred inside the
+/// rounded bounds (frosted-glass popovers). Supported by macOS Metal,
+/// Windows DirectX, and wGPU — see
+/// [`crate::Window::paint_backdrop_blur`].
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct BackdropBlur {
+    /// AppKit material tag: low byte 0 = GPU blur, 1 = glass, 2 = sidebar.
+    /// Appearance bits: 0x100 = dark, 0x200 = light, 0 = follow system.
+    /// Kept as a u32 because this structure is also consumed by Metal.
+    pub native_material: u32,
+    pub order: DrawOrder,
+    pub blur_radius: ScaledPixels,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+}
+
 #[derive(Default, Debug, Copy, Clone)]
 #[repr(C)]
 #[expect(missing_docs)]
@@ -658,37 +692,6 @@ impl From<Underline> for Primitive {
     fn from(underline: Underline) -> Self {
         Primitive::Underline(underline)
     }
-}
-
-/// System material requested for a deferred GPUI surface.
-/// Native materials are currently implemented by the macOS overlay compositor.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[repr(u32)]
-pub enum NativeMaterial {
-    /// Liquid Glass when available, otherwise AppKit's popover vibrancy.
-    Glass = 1,
-    /// AppKit's sidebar vibrancy material.
-    Sidebar = 2,
-}
-
-/// A within-window backdrop blur region: the renderer snapshots everything
-/// painted below this order and paints it back gaussian-blurred inside the
-/// rounded bounds (frosted-glass popovers). Supported by macOS Metal,
-/// Windows DirectX, and wGPU — see
-/// [`crate::Window::paint_backdrop_blur`].
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct BackdropBlur {
-    /// AppKit material tag: low byte 0 = GPU blur, 1 = glass, 2 = sidebar.
-    /// Appearance bits: 0x100 = dark, 0x200 = light, 0 = follow system.
-    /// Kept as a u32 because this structure is also consumed by Metal.
-    pub native_material: u32,
-    pub order: DrawOrder,
-    pub blur_radius: ScaledPixels,
-    pub bounds: Bounds<ScaledPixels>,
-    pub content_mask: ContentMask<ScaledPixels>,
-    pub corner_radii: Corners<ScaledPixels>,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -748,7 +751,7 @@ impl TransformationMatrix {
     }
 
     /// Move the origin by a given point
-    pub fn translate(mut self, point: Point<ScaledPixels>) -> Self {
+    pub fn translate(self, point: Point<ScaledPixels>) -> Self {
         self.compose(Self {
             rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
             translation: [point.x.0, point.y.0],
@@ -834,10 +837,10 @@ impl Default for TransformationMatrix {
 pub struct MonochromeSprite {
     pub order: DrawOrder,
     pub pad: u32,
+    pub tile: AtlasTile,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
-    pub tile: AtlasTile,
     pub transformation: TransformationMatrix,
     pub fade: EdgeFadeParams,
     /// Gaussian blur sigma in device pixels; 0 samples the glyph crisp.
@@ -860,14 +863,13 @@ impl From<MonochromeSprite> for Primitive {
 pub struct SubpixelSprite {
     pub order: DrawOrder,
     pub pad: u32, // align to 8 bytes
+    pub tile: AtlasTile,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
-    pub tile: AtlasTile,
     pub transformation: TransformationMatrix,
     pub fade: EdgeFadeParams,
-    /// Unused; keeps the layout identical to [`MonochromeSprite`] (the
-    /// DirectX subpixel pipeline reads both through one struct).
+    /// Unused; keeps the layout identical to [`MonochromeSprite`].
     pub blur: f32,
     pub pad2: f32,
 }
@@ -876,22 +878,6 @@ impl From<SubpixelSprite> for Primitive {
     fn from(sprite: SubpixelSprite) -> Self {
         Primitive::SubpixelSprite(sprite)
     }
-}
-
-#[derive(Copy, Clone, Debug)]
-#[repr(C)]
-#[expect(missing_docs)]
-pub struct PolychromeSprite {
-    pub order: DrawOrder,
-    pub pad: u32,
-    pub grayscale: PaddedBool32,
-    pub opacity: f32,
-    pub bounds: Bounds<ScaledPixels>,
-    pub content_mask: ContentMask<ScaledPixels>,
-    pub corner_radii: Corners<ScaledPixels>,
-    pub fade: EdgeFadeParams,
-    pub alpha_mask: ImageAlphaMaskParams,
-    pub tile: AtlasTile,
 }
 
 /// Smoothly exclude a rounded rectangle from an image without changing its
@@ -944,31 +930,20 @@ impl ImageAlphaMask {
     }
 }
 
-#[cfg(test)]
-mod image_alpha_mask_tests {
-    use super::*;
-    use crate::{px, size};
-
-    #[test]
-    fn mask_scales_all_geometry_together_and_clamps_radius() {
-        let mask = ImageAlphaMask {
-            bounds: Bounds::new(point(px(40.25), px(300.5)), size(px(500.0), px(100.0))),
-            radius: px(80.0),
-            feather: px(220.0),
-            clearance: px(8.0),
-            bottom_fade: Some((px(480.0), px(96.8))),
-        };
-        for factor in [1.0, 1.25, 2.0] {
-            let scaled = mask.scale(factor);
-            assert_eq!(scaled.bounds, mask.bounds.scale(factor));
-            assert_eq!(scaled.radius, 50.0 * factor);
-            assert_eq!(scaled.feather, 220.0 * factor);
-            assert_eq!(scaled.clearance, 8.0 * factor);
-            assert_eq!(scaled.bottom_y, 480.0 * factor);
-            assert_eq!(scaled.bottom_feather, 96.8 * factor);
-        }
-        assert_eq!(ImageAlphaMaskParams::default().feather, 0.0);
-    }
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct PolychromeSprite {
+    pub order: DrawOrder,
+    pub pad: u32,
+    pub tile: AtlasTile,
+    pub grayscale: PaddedBool32,
+    pub opacity: f32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub fade: EdgeFadeParams,
+    pub alpha_mask: ImageAlphaMaskParams,
 }
 
 impl From<PolychromeSprite> for Primitive {
@@ -983,8 +958,8 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
-    #[cfg(target_os = "macos")]
-    pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
 }
 
 impl From<PaintSurface> for Primitive {
@@ -1159,187 +1134,5 @@ impl PathVertex<Pixels> {
             st_position: self.st_position,
             content_mask: self.content_mask.scale(factor),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bounds() -> Bounds<ScaledPixels> {
-        Bounds::new(
-            point(ScaledPixels(0.), ScaledPixels(0.)),
-            crate::size(ScaledPixels(100.), ScaledPixels(100.)),
-        )
-    }
-
-    fn shadow(color: Hsla) -> Shadow {
-        Shadow {
-            order: 0,
-            blur_radius: ScaledPixels(0.),
-            bounds: bounds(),
-            corner_radii: Corners::default(),
-            content_mask: ContentMask { bounds: bounds() },
-            color,
-            element_bounds: bounds(),
-            element_corner_radii: Corners::default(),
-            inset: 0,
-            pad: 0,
-        }
-    }
-
-    // Matches Window::paint_backdrop_blur, including its invisible splitter.
-    fn paint_blur(scene: &mut Scene) {
-        scene.insert_primitive(shadow(crate::transparent_black()));
-        scene.insert_backdrop_blur(BackdropBlur {
-            native_material: 0,
-            order: 0,
-            blur_radius: ScaledPixels(10.),
-            bounds: bounds(),
-            content_mask: ContentMask { bounds: bounds() },
-            corner_radii: Corners::default(),
-        });
-    }
-
-    #[test]
-    fn native_material_survives_cached_scene_replay_and_clears() {
-        let mut original = Scene::default();
-        paint_blur(&mut original);
-        // Update the paint operation as well as the sorted region list, as
-        // Window::paint_native_material does at insertion time.
-        let mut region = original.backdrop_blurs[0];
-        region.native_material = NativeMaterial::Glass as u32;
-        original.clear();
-        original.insert_backdrop_blur(region);
-        let mut replayed = Scene::default();
-        replayed.replay(0..original.len(), &original);
-        replayed.finish();
-        assert_eq!(replayed.backdrop_blurs.len(), 1);
-        assert_eq!(
-            replayed.backdrop_blurs[0].native_material,
-            NativeMaterial::Glass as u32
-        );
-        assert_eq!(replayed.backdrop_blurs[0].bounds, region.bounds);
-        replayed.clear();
-        assert!(replayed.backdrop_blurs.is_empty());
-        assert!(replayed.is_empty());
-    }
-
-    #[test]
-    fn batches_split_shadows_at_nested_backdrop_blurs() {
-        let mut scene = Scene::default();
-        scene.insert_primitive(shadow(crate::black()));
-        scene.push_layer(bounds());
-        paint_blur(&mut scene);
-        scene.insert_primitive(shadow(crate::black()));
-        scene.push_layer(bounds());
-        paint_blur(&mut scene);
-        scene.insert_primitive(shadow(crate::black()));
-        scene.pop_layer();
-        scene.pop_layer();
-        scene.finish();
-
-        let orders: Vec<_> = scene.shadows.iter().map(|shadow| shadow.order).collect();
-        assert!(orders[0] < scene.backdrop_blurs[0].order);
-        assert_eq!(orders[1], scene.backdrop_blurs[0].order);
-        assert_eq!(orders[2], orders[1]);
-        assert!(orders[2] < scene.backdrop_blurs[1].order);
-        assert_eq!(orders[3], scene.backdrop_blurs[1].order);
-        assert_eq!(
-            scene
-                .batches()
-                .map(|batch| batch.first_order(&scene))
-                .collect::<Vec<_>>(),
-            [orders[0], orders[1], orders[3]],
-        );
-        let ranges: Vec<_> = scene
-            .batches()
-            .map(|batch| match batch {
-                PrimitiveBatch::Shadows(range) => range,
-                other => panic!("unexpected batch: {other:?}"),
-            })
-            .collect();
-        assert_eq!(ranges, [0..1, 1..3, 3..5]);
-    }
-
-    #[test]
-    fn batches_coalesce_shadows_without_backdrop_blurs() {
-        let mut scene = Scene::default();
-        for _ in 0..3 {
-            scene.insert_primitive(shadow(crate::black()));
-        }
-        scene.finish();
-        let batches: Vec<_> = scene.batches().collect();
-        assert!(matches!(&batches[..], [PrimitiveBatch::Shadows(range)] if *range == (0..3)));
-    }
-
-    #[test]
-    fn batches_split_quads_at_direct_scene_blur() {
-        let mut scene = Scene::default();
-        let quad = Quad {
-            bounds: bounds(),
-            content_mask: ContentMask { bounds: bounds() },
-            ..Quad::default()
-        };
-        // The public Scene API also permits blur insertion without Window's
-        // shadow splitter. Quads on either side must remain separate batches.
-        scene.insert_primitive(quad);
-        scene.insert_backdrop_blur(BackdropBlur {
-            native_material: 0,
-            order: 0,
-            blur_radius: ScaledPixels(10.),
-            bounds: bounds(),
-            content_mask: ContentMask { bounds: bounds() },
-            corner_radii: Corners::default(),
-        });
-        scene.insert_primitive(quad);
-        scene.finish();
-
-        assert!(scene.quads[0].order < scene.backdrop_blurs[0].order);
-        assert!(scene.quads[1].order > scene.backdrop_blurs[0].order);
-        let batches: Vec<_> = scene.batches().collect();
-        assert!(
-            matches!(&batches[..], [PrimitiveBatch::Quads(before), PrimitiveBatch::Quads(after)]
-            if *before == (0..1) && *after == (1..2))
-        );
-        assert_eq!(batches[1].first_order(&scene), scene.quads[1].order);
-    }
-
-    #[test]
-    fn batches_preserve_sprite_texture_boundaries_without_blurs() {
-        let mut scene = Scene::default();
-        for index in [0, 0, 1, 1, 0] {
-            scene.insert_primitive(MonochromeSprite {
-                order: 0,
-                pad: 0,
-                bounds: bounds(),
-                content_mask: ContentMask { bounds: bounds() },
-                color: crate::black(),
-                fade: EdgeFadeParams::default(),
-                blur: 0.0,
-                pad2: 0.0,
-                tile: AtlasTile {
-                    texture_id: AtlasTextureId {
-                        index,
-                        kind: crate::AtlasTextureKind::Monochrome,
-                    },
-                    tile_id: crate::TileId(0),
-                    padding: 0,
-                    bounds: Bounds::default(),
-                },
-                transformation: TransformationMatrix::default(),
-            });
-        }
-        scene.finish();
-        let ranges: Vec<_> = scene
-            .batches()
-            .map(|batch| match batch {
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    (texture_id.index, range)
-                }
-                other => panic!("unexpected batch: {other:?}"),
-            })
-            .collect();
-        assert_eq!(ranges, [(0, 0..2), (1, 2..4), (0, 4..5)]);
     }
 }

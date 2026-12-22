@@ -6,6 +6,7 @@ members = [
     "crates/dither",
     "crates/collections",
     "crates/gpui",
+    "crates/gpui_apple",
     "crates/gpui_linux",
     "crates/gpui_macos",
     "crates/gpui_macros",
@@ -88,6 +89,7 @@ futures-concurrency = "7.7.1"
 futures-lite = "1.13"
 globset = "0.4"
 gpui = { path = "crates/gpui", default-features = false }
+gpui_apple = { path = "crates/gpui_apple", default-features = false }
 gpui_linux = { path = "crates/gpui_linux", default-features = false }
 gpui_macos = { path = "crates/gpui_macos", default-features = false }
 gpui_macros = { path = "crates/gpui_macros" }

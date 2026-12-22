@@ -1,6 +1,4 @@
-// Keep the DirectX structured-buffer ABI in sync with gpui scene primitives
-// and implement their scoped EdgeFade effect.
-
+// Modified by Longbridge for gpui-fast.
 #include "alpha_correction.hlsl"
 
 cbuffer GlobalParams: register(b0) {
@@ -10,6 +8,11 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     uint3 global_pad;
+};
+
+cbuffer BatchParams: register(b1) {
+    uint batch_start_index;
+    uint3 batch_pad;
 };
 
 Texture2D<float4> t_sprite: register(t0);
@@ -39,7 +42,6 @@ struct Edges {
     float left;
 };
 
-// Mirrors gpui::EdgeFadeParams exactly (14 x f32, 56 bytes).
 struct EdgeFadeParams {
     float top_y;
     float bottom_y;
@@ -56,6 +58,32 @@ struct EdgeFadeParams {
     float clip_radius;
     float clip_pad;
 };
+
+float edge_fade_alpha(float2 position, EdgeFadeParams fade) {
+    float ramp = 1.0;
+    if (fade.band_top > 0.0) {
+        ramp = min(ramp, clamp((position.y - fade.top_y) / fade.band_top, 0.0, 1.0));
+    }
+    if (fade.band_bottom > 0.0) {
+        ramp = min(ramp, clamp((fade.bottom_y - position.y) / fade.band_bottom, 0.0, 1.0));
+    }
+    if (fade.band_left > 0.0) {
+        ramp = min(ramp, clamp((position.x - fade.left_x) / fade.band_left, 0.0, 1.0));
+    }
+    if (fade.band_right > 0.0) {
+        ramp = min(ramp, clamp((fade.right_x - position.x) / fade.band_right, 0.0, 1.0));
+    }
+    float alpha = ramp * ramp;
+    if (fade.clip_right > fade.clip_left) {
+        float2 half_size = float2(fade.clip_right - fade.clip_left, fade.clip_bottom - fade.clip_top) * 0.5;
+        float2 center = float2(fade.clip_left, fade.clip_top) + half_size;
+        float radius = min(fade.clip_radius, min(half_size.x, half_size.y));
+        float2 q = abs(position - center) - half_size + radius;
+        float distance = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        alpha *= saturate(0.5 - distance);
+    }
+    return alpha;
+}
 
 struct Hsla {
     float h;
@@ -141,44 +169,14 @@ float4 distance_from_clip_rect_transformed(float2 unit_vertex, Bounds bounds, Bo
     return distance_from_clip_rect_impl(transformed, clip_bounds);
 }
 
-// Per-pixel scoped edge fade. A zero band disables that edge and a zeroed
-// struct is a no-op. Squaring matches gpui's CPU, Metal, and WGPU curves.
-float edge_fade_alpha(float2 position, EdgeFadeParams fade) {
-    float ramp = 1.0;
-    if (fade.band_top > 0.0) {
-        ramp = min(ramp, clamp((position.y - fade.top_y) / fade.band_top, 0.0, 1.0));
-    }
-    if (fade.band_bottom > 0.0) {
-        ramp = min(ramp, clamp((fade.bottom_y - position.y) / fade.band_bottom, 0.0, 1.0));
-    }
-    if (fade.band_left > 0.0) {
-        ramp = min(ramp, clamp((position.x - fade.left_x) / fade.band_left, 0.0, 1.0));
-    }
-    if (fade.band_right > 0.0) {
-        ramp = min(ramp, clamp((fade.right_x - position.x) / fade.band_right, 0.0, 1.0));
-    }
-    float alpha = ramp * ramp;
-    if (fade.clip_right > fade.clip_left) {
-        // Rounded-rectangle clip: signed distance to the scope's edge, with
-        // a one-pixel antialiased transition.
-        float2 half_size = float2(fade.clip_right - fade.clip_left, fade.clip_bottom - fade.clip_top) * 0.5;
-        float2 center = float2(fade.clip_left, fade.clip_top) + half_size;
-        float radius = min(fade.clip_radius, min(half_size.x, half_size.y));
-        float2 q = abs(position - center) - half_size + radius;
-        float distance = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-        alpha *= saturate(0.5 - distance);
-    }
-    return alpha;
-}
-
 // Convert linear RGB to sRGB
 float3 linear_to_srgb(float3 color) {
-    return pow(color, float3(2.2, 2.2, 2.2));
+    return pow(color, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
 // Convert sRGB to linear RGB
 float3 srgb_to_linear(float3 color) {
-    return pow(color, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    return pow(color, float3(2.2, 2.2, 2.2));
 }
 
 /// Hsla to linear RGBA conversion.
@@ -443,7 +441,7 @@ float4 gradient_color(Background background,
             // ±2/255 for RGB (enough for dark-on-dark compositing),
             // ±3/255 for alpha (needs more because alpha × dark color = tiny steps).
             {
-                float2 seed = position * 0.6180339887; // golden ratio spread
+                float2 seed = (position - bounds.origin) * 0.6180339887; // golden ratio spread
                 float r1 = frac(sin(dot(seed, float2(12.9898, 78.233))) * 43758.5453);
                 float r2 = frac(sin(dot(seed, float2(39.3460, 11.135))) * 24634.6345);
                 float tri = r1 + r2 - 1.0; // triangular PDF, range [-1, +1]
@@ -577,8 +575,9 @@ struct QuadFragmentInput {
 
 StructuredBuffer<Quad> quads: register(t1);
 
-QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint quad_id: SV_InstanceID) {
+QuadVertexOutput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
     float4 device_position = to_device_position(unit_vertex, quad.bounds);
 
@@ -931,8 +930,9 @@ struct ShadowFragmentInput {
 
 StructuredBuffer<Shadow> shadows: register(t1);
 
-ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint shadow_id: SV_InstanceID) {
+ShadowVertexOutput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint shadow_id = batch_start_index + instance_id;
     Shadow shadow = shadows[shadow_id];
 
     Bounds bounds;
@@ -1136,8 +1136,9 @@ struct UnderlineFragmentInput {
 
 StructuredBuffer<Underline> underlines: register(t1);
 
-UnderlineVertexOutput underline_vertex(uint vertex_id: SV_VertexID, uint underline_id: SV_InstanceID) {
+UnderlineVertexOutput underline_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint underline_id = batch_start_index + instance_id;
     Underline underline = underlines[underline_id];
     float4 device_position = to_device_position(unit_vertex, underline.bounds);
     float4 clip_distance = distance_from_clip_rect(unit_vertex, underline.bounds,
@@ -1188,10 +1189,10 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
 struct MonochromeSprite {
     uint order;
     uint pad;
+    AtlasTile tile;
     Bounds bounds;
     Bounds content_mask;
     Hsla color;
-    AtlasTile tile;
     TransformationMatrix transformation;
     EdgeFadeParams fade;
     float blur;
@@ -1202,7 +1203,7 @@ struct MonochromeSpriteVertexOutput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
-    nointerpolation uint sprite_id: TEXCOORD1;
+    nointerpolation uint sprite_id: TEXCOORD0;
     float4 clip_distance: SV_ClipDistance;
 };
 
@@ -1210,30 +1211,31 @@ struct MonochromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float4 color: COLOR;
-    nointerpolation uint sprite_id: TEXCOORD1;
+    nointerpolation uint sprite_id: TEXCOORD0;
     float4 clip_distance: SV_ClipDistance;
 };
 
 StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
 
-MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+MonochromeSpriteVertexOutput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint sprite_id = batch_start_index + instance_id;
     MonochromeSprite sprite = mono_sprites[sprite_id];
     float4 device_position =
         to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
     float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
-    // A blurred sprite's quad is inflated by 3*sigma per side; map uv so the
-    // content keeps its size and the margin addresses past the tile — the
-    // fragment zeroes those taps. Tile pixels scale by tile/quad (SVGs
-    // rasterize oversampled), so with zero blur — including every subpixel
-    // sprite sharing this vertex — this reduces to to_tile_position.
     float blur_pad = 3.0 * sprite.blur;
-    float2 vertex_atlas_size;
-    t_sprite.GetDimensions(vertex_atlas_size.x, vertex_atlas_size.y);
-    float2 quad_size = sprite.bounds.size;
-    float2 unpadded_size = max(quad_size - 2.0 * blur_pad, float2(1e-6, 1e-6));
-    float2 tile_px = (unit_vertex * quad_size - blur_pad) * (float2(sprite.tile.bounds.size) / unpadded_size);
-    float2 tile_position = (float2(sprite.tile.bounds.origin) + tile_px) / vertex_atlas_size;
+    float2 tile_position;
+    if (blur_pad > 0.0) {
+        float2 vertex_atlas_size;
+        t_sprite.GetDimensions(vertex_atlas_size.x, vertex_atlas_size.y);
+        float2 quad_size = sprite.bounds.size;
+        float2 unpadded_size = max(quad_size - 2.0 * blur_pad, float2(1e-6, 1e-6));
+        float2 tile_px = (unit_vertex * quad_size - blur_pad) * (float2(sprite.tile.bounds.size) / unpadded_size);
+        tile_position = (float2(sprite.tile.bounds.origin) + tile_px) / vertex_atlas_size;
+    } else {
+        tile_position = to_tile_position(unit_vertex, sprite.tile);
+    }
     float4 color = hsla_to_rgba(sprite.color);
 
     MonochromeSpriteVertexOutput output;
@@ -1249,9 +1251,6 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     MonochromeSprite sprite = mono_sprites[input.sprite_id];
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
     if (sprite.blur > 0.0) {
-        // Gaussian taps around the texel; taps outside the tile read as
-        // transparent, in-tile taps clamp half a texel in so linear
-        // filtering never bleeds a neighboring glyph.
         float sigma = sprite.blur;
         float2 atlas_size;
         t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
@@ -1266,12 +1265,12 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
         float total = 0.0;
         for (int y = -radius; y <= radius; y++) {
             for (int x = -radius; x <= radius; x++) {
-                float2 offset = float2(x, y);
+                float2 offset = float2(float(x), float(y));
                 float weight = exp(-dot(offset, offset) / (2.0 * sigma * sigma));
                 float2 uv = input.tile_position + offset * texel;
                 float tap = 0.0;
                 if (all(uv >= tile_min) && all(uv <= tile_max)) {
-                    tap = t_sprite.SampleLevel(s_sprite, clamp(uv, inset_min, inset_max), 0).r;
+                    tap = t_sprite.SampleLevel(s_sprite, clamp(uv, inset_min, inset_max), 0.0).r;
                 }
                 accum += weight * tap;
                 total += weight;
@@ -1283,20 +1282,22 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     return float4(input.color.rgb, input.color.a * alpha_corrected * edge_fade_alpha(input.position.xy, sprite.fade));
 }
 
-MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
-    return monochrome_sprite_vertex(vertex_id, sprite_id);
+MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    return monochrome_sprite_vertex(vertex_id, instance_id);
 }
 
 SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentInput input) {
+    MonochromeSprite sprite = mono_sprites[input.sprite_id];
     float3 sample = t_sprite.Sample(s_sprite, input.tile_position).rgb;
     if (is_bgr) {
         sample = sample.bgr;
     }
     float3 alpha_corrected = apply_contrast_and_gamma_correction3(sample, input.color.rgb, subpixel_enhanced_contrast, gamma_ratios);
+    float fade = edge_fade_alpha(input.position.xy, sprite.fade);
 
     SubpixelSpriteFragmentOutput output;
     output.foreground = float4(input.color.rgb, 1.0f);
-    output.alpha = float4(input.color.a * alpha_corrected * edge_fade_alpha(input.position.xy, mono_sprites[input.sprite_id].fade), 1.0f);
+    output.alpha = float4(input.color.a * fade * alpha_corrected, 1.0f);
     return output;
 }
 
@@ -1323,14 +1324,16 @@ float image_mask_alpha(float2 position, ImageAlphaMaskParams mask) {
     float2 q = abs(position - center) - half_size + mask.radius;
     float distance = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - mask.radius;
     float alpha = smoothstep(0.0, mask.feather, distance - mask.clearance);
-    if (mask.bottom_feather > 0.0)
+    if (mask.bottom_feather > 0.0) {
         alpha = min(alpha, smoothstep(0.0, mask.bottom_feather, mask.bottom_y - position.y));
+    }
     return alpha;
 }
 
 struct PolychromeSprite {
     uint order;
     uint pad;
+    AtlasTile tile;
     uint grayscale;
     float opacity;
     Bounds bounds;
@@ -1338,7 +1341,6 @@ struct PolychromeSprite {
     Corners corner_radii;
     EdgeFadeParams fade;
     ImageAlphaMaskParams alpha_mask;
-    AtlasTile tile;
 };
 
 struct PolychromeSpriteVertexOutput {
@@ -1356,8 +1358,9 @@ struct PolychromeSpriteFragmentInput {
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
 
-PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexID, uint sprite_id: SV_InstanceID) {
+PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint sprite_id = batch_start_index + instance_id;
     PolychromeSprite sprite = poly_sprites[sprite_id];
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
     float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
@@ -1382,9 +1385,9 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         float3 grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = float4(grayscale, sample.a);
     }
-    color.a *= sprite.opacity * saturate(0.5 - distance)
-        * edge_fade_alpha(input.position.xy, sprite.fade)
-        * image_mask_alpha(input.position.xy, sprite.alpha_mask);
+    color.a *= sprite.opacity * saturate(0.5 - distance) *
+        edge_fade_alpha(input.position.xy, sprite.fade) *
+        image_mask_alpha(input.position.xy, sprite.alpha_mask);
     return color;
 }
 
@@ -1412,15 +1415,12 @@ BackdropVertex backdrop_pass_vertex(uint vertex_id: SV_VertexID) {
 }
 
 float4 backdrop_pass_fragment(BackdropVertex input): SV_Target {
-    // Defense in depth: bound the dynamic loop before converting to int.
-    // Matches MAX_SIGMA in directx_renderer/backdrop.rs.
     float sigma = clamp(backdrop_kernel.z, 1., 64.);
     int radius = min(int(ceil(3. * sigma)), 192);
     float2 step_uv = backdrop_kernel.xy;
     float4 sum = 0.;
     if (radius <= 128) {
         if (backdrop_kernel.w == 1.) {
-            // Combine neighboring taps using linear filtering at unit stride.
             sum = t_sprite.SampleLevel(s_sprite, input.uv, 0.) * backdrop_weights[0].x;
             [loop] for (int k = 1; k <= radius; k += 2) {
                 uint index = uint(k);
@@ -1440,7 +1440,6 @@ float4 backdrop_pass_fragment(BackdropVertex input): SV_Target {
         }
         return sum;
     }
-    // Compute uncached weights, with a hard maximum of 385 samples per pixel.
     float total_weight = 0.;
     [loop] for (int k = -radius; k <= radius; ++k) {
         float weight = exp(-float(k) * float(k) / (2. * sigma * sigma));
@@ -1461,13 +1460,10 @@ BackdropVertex backdrop_composite_vertex(uint vertex_id: SV_VertexID) {
 
 float4 backdrop_composite_fragment(BackdropVertex input): SV_Target {
     float2 position = input.position.xy;
-    // Blending is disabled. Discard outside the mask/rounded bounds instead
-    // of returning transparent black, which would erase the existing frame.
     if (any(position < backdrop_clip.origin) || any(position >= backdrop_clip.origin + backdrop_clip.size)
         || quad_sdf(position, backdrop_bounds, backdrop_corners) > 0.) {
         discard;
     }
     float2 uv = (position - backdrop_source.xy) / backdrop_source.zw;
-    // The entire sampled RGBA is premultiplied; do not multiply alpha again.
     return t_sprite.SampleLevel(s_sprite, uv, 0.);
 }

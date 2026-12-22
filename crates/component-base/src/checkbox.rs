@@ -502,7 +502,7 @@ mod tests {
                 parent_clicks,
             }
         });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         (cx, changes, parent_clicks)
     }
 
@@ -527,7 +527,7 @@ mod tests {
         changes.borrow_mut().clear();
         cx.update(|window, cx| {
             assert!(window.focused(cx).is_some());
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
 
         for key in ["enter", "space"] {
@@ -690,7 +690,7 @@ mod tests {
         let captured: Captured = Arc::new(Mutex::new(None));
         let result = captured.clone();
         let (_, cx) = cx.add_window_view(move |_, _| A11yProbe { captured });
-        cx.update(|window, cx| window.draw(cx).clear());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         let [unchecked, checked, mixed, disabled] = result.lock().unwrap().take().unwrap();
 
         assert_eq!(unchecked.role(), Role::CheckBox);
