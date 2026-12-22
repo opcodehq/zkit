@@ -5181,6 +5181,12 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     ///
+    /// Returns the currently active per-pixel [`EdgeFade`] scope, if any.
+    #[inline]
+    pub fn current_edge_fade(&self) -> Option<EdgeFade> {
+        self.edge_fade
+    }
+
     /// Executes the provided function with a per-pixel [`EdgeFade`] applied.
     pub fn with_edge_fade<R>(
         &mut self,

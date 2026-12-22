@@ -31,7 +31,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 /// Press and release each key. Enter/Space activation fires on key-up.
 fn press(cx: &mut VisualTestContext, keys: &str) {
     for key in keys.split(' ') {
-        let keystroke = Keystroke::parse(key).unwrap();
+        let keystroke = Keystroke::parse_with_os(key, gpui::OperatingSystem::Unknown).unwrap();
         cx.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,
